@@ -136,6 +136,7 @@ def render_point_emitters(
     area_scale = (30.0 / max(ground_px_m, 6.0)) ** 1.55
 
     hdr = np.zeros((height, width, 3), dtype=np.float32)
+    road_hdr = np.zeros((height, width, 3), dtype=np.float32)
     con = duckdb.connect()
     con.execute("INSTALL spatial; LOAD spatial;")
 
@@ -215,12 +216,12 @@ def render_point_emitters(
 
             h1 = _hash01(mx, my, 1.0)
             h2 = _hash01(mx, my, 2.0)
-            dropout = 0.34 if rcls == "residential" else (0.18 if rcls == "tertiary" else 0.04)
+            dropout = 0.36 if rcls == "residential" else (0.20 if rcls == "tertiary" else 0.08)
             keep = h1 >= dropout
             if not np.any(keep):
                 continue
             mx, my, h2 = mx[keep], my[keep], h2[keep]
-            jitter = 0.50 + 1.00 * h2
+            jitter = 0.42 + 1.15 * h2
             fl = (base_flux * jitter * area_scale).astype(np.float32)
 
             # Spatially coherent LED vs. sodium neighborhoods (matches real airplane & ISS-73 shots)
@@ -245,7 +246,7 @@ def render_point_emitters(
 
     if lamp_mx_list:
         _splat_points(
-            hdr,
+            road_hdr,
             np.concatenate(lamp_mx_list),
             np.concatenate(lamp_my_list),
             np.concatenate(lamp_fl_list),
@@ -348,18 +349,27 @@ def render_point_emitters(
         unclass_large = (
             ((is_res == 0) & (area > 1200.0)).astype(np.float32) * np.sqrt(area / 1000.0) * 0.75
         )
-        # Residential roofs are dark from aircraft; only ~16% of homes show a faint yard/porch dot
+        # Residential roofs are dark from aircraft; only ~14% of homes show a faint yard/porch dot.
+        # In developing regions where Open Buildings footprints lack subtype/POI tags ('unknown'),
+        # a heavy-tailed 2.5% sparkle models real corner shops, mosques, plazas, and market stalls
+        # so dense villages read as crisp pinpoint clusters rather than flat dim smudges.
+        is_small = (tall_boost < 0.1) & (large_comm < 0.1) & (unclass_large < 0.1)
+        is_unclass_spark = is_small & (is_res == 0) & (hb > 0.975)
         res_glow = np.where(
-            (tall_boost < 0.1) & (large_comm < 0.1) & (unclass_large < 0.1) & (hb > 0.84),
-            0.055 * (0.5 + hb),
-            0.0,
+            is_unclass_spark,
+            0.75 + 0.95 * _hash01(bmx, bmy, 8.0),
+            np.where(is_small & (hb > 0.86), 0.048 * (0.5 + hb), 0.0),
         )
 
         bflux = ((tall_boost * 2.4 + large_comm + unclass_large + res_glow) * area_scale).astype(
             np.float32
         )
         cool_w = np.clip(
-            0.22 + 0.60 * is_trans + 0.45 * np.clip(tall_boost / 2.0, 0, 1) + 0.42 * is_comm,
+            0.22
+            + 0.60 * is_trans
+            + 0.45 * np.clip(tall_boost / 2.0, 0, 1)
+            + 0.42 * is_comm
+            + 0.52 * is_unclass_spark.astype(np.float32),
             0.0,
             0.95,
         )[:, None]
@@ -437,10 +447,13 @@ def render_point_emitters(
             bounds_3857,
         )
 
-    # 5. Modulate by measured VIIRS radiance (gates dark/rural regions to 0 & conserves
-    #    regional light balance across suburbs vs. major urban cores)
-    viirs_gate = np.clip(viirs, 0.0, 1.0) ** 0.95
-    hdr *= viirs_gate[..., None]
+    # 5. Modulate by measured VIIRS radiance:
+    #    - Hubs (buildings, POIs, intersections, ports) keep full visibility down into small towns
+    #      and villages (viirs ** 0.90).
+    #    - Road segments attenuate more steeply in dim rural/agricultural corridors (viirs ** 1.45)
+    #      so inter-village highways read as delicate beaded threads instead of solid glowing ribbons.
+    v_clip = np.clip(viirs, 0.0, 1.0)
+    hdr = hdr * (v_clip**0.90)[..., None] + road_hdr * (v_clip**1.45)[..., None]
 
     # 5b. Unmapped isolated VIIRS peaks (e.g. Permian/Bakken oil flares, offshore platforms,
     #     remote mines, or unmapped hamlets):
