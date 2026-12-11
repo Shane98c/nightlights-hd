@@ -308,11 +308,11 @@ def render_point_emitters(
         is_bright = np.array(
             [any(k in str(c).lower() for k in bright_kw) for c in cats], dtype=np.float32
         )
-        pflux = ((0.35 + 1.15 * is_bright) * (0.6 + 0.8 * h_poi) * area_scale).astype(np.float32)
-        cool_mix = np.clip(0.35 + 0.45 * is_bright + 0.20 * _hash01(pmx, pmy, 6.0), 0.0, 1.0)[
+        pflux = ((0.22 + 0.95 * is_bright) * (0.6 + 0.8 * h_poi) * area_scale).astype(np.float32)
+        cool_mix = np.clip(0.18 + 0.58 * is_bright + 0.18 * _hash01(pmx, pmy, 6.0), 0.0, 1.0)[
             :, None
         ]
-        pcol = (1.0 - cool_mix) * COLOR_NEUTRAL_WHITE + cool_mix * COLOR_COOL_LED
+        pcol = (1.0 - cool_mix) * COLOR_WARM_GOLD + cool_mix * COLOR_COOL_LED
         _splat_points(hdr, pmx, pmy, pflux, pcol, bounds_3857)
 
     # 3. Overture Buildings (skyscrapers, airport terminals, commercial/industrial vs dim homes)
@@ -351,27 +351,27 @@ def render_point_emitters(
         )
         # Residential roofs are dark from aircraft; only ~14% of homes show a faint yard/porch dot.
         # In developing regions where Open Buildings footprints lack subtype/POI tags ('unknown'),
-        # a heavy-tailed 2.5% sparkle models real corner shops, mosques, plazas, and market stalls
-        # so dense villages read as crisp pinpoint clusters rather than flat dim smudges.
+        # a heavy-tailed 1.2% sparkle models real corner shops, mosques, plazas, and market stalls
+        # so dense villages read as crisp pinpoint clusters without snowing over megacities.
         is_small = (tall_boost < 0.1) & (large_comm < 0.1) & (unclass_large < 0.1)
-        is_unclass_spark = is_small & (is_res == 0) & (hb > 0.975)
+        is_unclass_spark = is_small & (is_res == 0) & (hb > 0.988)
         res_glow = np.where(
             is_unclass_spark,
-            0.75 + 0.95 * _hash01(bmx, bmy, 8.0),
-            np.where(is_small & (hb > 0.86), 0.048 * (0.5 + hb), 0.0),
+            0.70 + 0.85 * _hash01(bmx, bmy, 8.0),
+            np.where(is_small & (hb > 0.86), 0.045 * (0.5 + hb), 0.0),
         )
 
         bflux = ((tall_boost * 2.4 + large_comm + unclass_large + res_glow) * area_scale).astype(
             np.float32
         )
         cool_w = np.clip(
-            0.22
+            0.20
             + 0.60 * is_trans
             + 0.45 * np.clip(tall_boost / 2.0, 0, 1)
-            + 0.42 * is_comm
-            + 0.52 * is_unclass_spark.astype(np.float32),
+            + 0.40 * is_comm
+            + 0.34 * is_unclass_spark.astype(np.float32),
             0.0,
-            0.95,
+            0.94,
         )[:, None]
         bcol = (1.0 - cool_w) * COLOR_WARM_GOLD + cool_w * (
             COLOR_COOL_LED * 0.75 + COLOR_NEUTRAL_WHITE * 0.25
@@ -501,6 +501,19 @@ def render_point_emitters(
             cmy = pmy + np.sin(ang) * rad_m
             cfl = (1.15 * peak_strength * area_scale).astype(np.float32)
             _splat_points(hdr, cmx, cmy, cfl, COLOR_SODIUM, bounds_3857)
+
+    # 5c. Physical vertical-occlusion compression: dense urban blocks (Paris, Tokyo, Rome,
+    #     Sao Paulo) can stack 30-50 Overture POIs & buildings into a single 30m pixel.
+    #     Upper floors/roofs self-occlude, so upward flux saturates sub-linearly instead of
+    #     blowing out entire historic cores into solid white snowstorms.
+    px_lum = 0.2126 * hdr[..., 0] + 0.7152 * hdr[..., 1] + 0.0722 * hdr[..., 2]
+    occ_knee = 1.55
+    occ_scale = np.where(
+        px_lum > 1e-6,
+        (occ_knee * np.log1p(px_lum / occ_knee)) / np.maximum(px_lum, 1e-6),
+        1.0,
+    )
+    hdr *= occ_scale[..., None]
 
     # 6. Flight-altitude optical PSF (tight core preserves pitch-black yards, parks, and
     #    golf courses; wide atmospheric skyglow bloom applies only to intense bright hubs!)
