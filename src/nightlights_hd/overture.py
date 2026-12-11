@@ -66,10 +66,12 @@ class OvertureFetcher:
         """Ensure buildings, places, roads, and landuse parquets exist for bbox=(W,S,E,N)."""
         if self.prebuilt_prefix is not None:
             p = self.prebuilt_prefix
+            r_v2 = Path(f"{p}_roads_v2.parquet")
+            r_path = r_v2 if r_v2.exists() else Path(f"{p}_roads.parquet")
             return OvertureBlockCache(
                 buildings=Path(f"{p}_buildings.parquet"),
                 places=Path(f"{p}_places.parquet"),
-                roads=Path(f"{p}_roads.parquet"),
+                roads=r_path,
                 landuse=Path(f"{p}_landuse.parquet"),
             )
 
@@ -79,7 +81,7 @@ class OvertureFetcher:
         ).hexdigest()[:16]
         b_path = self.cache_dir / f"{key}_buildings.parquet"
         p_path = self.cache_dir / f"{key}_places.parquet"
-        r_path = self.cache_dir / f"{key}_roads.parquet"
+        r_path = self.cache_dir / f"{key}_roads_v2.parquet"
         l_path = self.cache_dir / f"{key}_landuse.parquet"
 
         if b_path.exists() and p_path.exists() and r_path.exists() and l_path.exists():
@@ -133,18 +135,45 @@ class OvertureFetcher:
             con.execute(
                 f"""
                 COPY (
+                  WITH box AS MATERIALIZED (
+                    SELECT
+                      geometry,
+                      class,
+                      road_flags,
+                      bbox.xmin AS xmin,
+                      bbox.ymin AS ymin,
+                      bbox.xmax AS xmax,
+                      bbox.ymax AS ymax
+                    FROM read_parquet('{s3}/theme=transportation/type=segment/*', hive_partitioning=1)
+                    WHERE bbox.xmin <= {east} AND bbox.xmax >= {west}
+                      AND bbox.ymin <= {north} AND bbox.ymax >= {south}
+                      AND subtype = 'road'
+                      AND class IN ({cls_sql})
+                  )
                   SELECT
                     ST_AsWKB(geometry) AS wkb,
                     class,
-                    bbox.xmin AS xmin,
-                    bbox.ymin AS ymin,
-                    bbox.xmax AS xmax,
-                    bbox.ymax AS ymax
-                  FROM read_parquet('{s3}/theme=transportation/type=segment/*', hive_partitioning=1)
-                  WHERE bbox.xmin <= {east} AND bbox.xmax >= {west}
-                    AND bbox.ymin <= {north} AND bbox.ymax >= {south}
-                    AND subtype = 'road'
-                    AND class IN ({cls_sql})
+                    xmin,
+                    ymin,
+                    xmax,
+                    ymax
+                  FROM box
+                  WHERE NOT COALESCE(
+                    list_bool_or(
+                      list_transform(
+                        COALESCE(road_flags, []),
+                        lambda f: (
+                          list_contains(COALESCE(f."values", []), 'is_tunnel')
+                          OR list_contains(COALESCE(f."values", []), 'is_under_construction')
+                        )
+                        AND (
+                          f."between" IS NULL
+                          OR (f."between"[2] - f."between"[1]) >= 0.45
+                        )
+                      )
+                    ),
+                    FALSE
+                  )
                 ) TO '{tmp}' (FORMAT PARQUET)
                 """
             )

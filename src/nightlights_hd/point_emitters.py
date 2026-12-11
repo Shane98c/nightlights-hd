@@ -389,7 +389,7 @@ def render_point_emitters(
             loc_v_k = loc_v[keep]
             if rcls in ("motorway", "trunk"):
                 rural_damp = np.clip(loc_v_k / 14.0, 0.22, 1.0) * (
-                    1.0 + 0.55 * np.clip((loc_v_k - 18.0) / 28.0, 0.0, 1.0)
+                    1.0 + 0.30 * np.clip((loc_v_k - 18.0) / 28.0, 0.0, 1.0)
                 )
             elif rcls == "primary":
                 rural_damp = np.clip(loc_v_k / 14.0, 0.22, 1.0)
