@@ -29,7 +29,7 @@ def _norm_luma(rgb: tuple[float, float, float]) -> np.ndarray:
 
 
 # Camera-balanced lamp approximations. VIIRS measures brightness, not spectrum.
-COLOR_HPS_DEEP = _norm_luma((1.00, 0.57, 0.21))
+COLOR_HPS_DEEP = _norm_luma((1.00, 0.64, 0.26))
 COLOR_WARM_GOLD = _norm_luma((1.00, 0.81, 0.54))
 COLOR_NEUTRAL_LED = _norm_luma((1.00, 0.97, 0.90))
 COLOR_COOL_LED = _norm_luma((0.78, 0.92, 1.00))
@@ -172,23 +172,27 @@ def _select_discrete_lamp_colors(
     rcls: str,
     urban: np.ndarray,
 ) -> np.ndarray:
-    """Assign discrete coherent lamp families per district/corridor (avoids beige averaging)."""
-    zone = _neighborhood_field(mx, my, scale_m=4600.0, phase=0.0)
-    sub = _neighborhood_field(mx, my, scale_m=1700.0, phase=2.1)
-    f = 0.72 * zone + 0.28 * sub
+    """Assign discrete lamp families driven by road class, urban density, and fine street-level variation.
+
+    Keeps large-scale regional drift subtle so megacities never show artificial color splotches,
+    while preserving real structural contrast (crisp LED arterials/cores vs. warm-gold side
+    streets and amber expressways).
+    """
+    zone = _neighborhood_field(mx, my, scale_m=7500.0, phase=0.0)
+    sub = _neighborhood_field(mx, my, scale_m=1400.0, phase=2.1)
+    f = 0.20 * zone + 0.12 * sub
     repl = _hash01(mx, my, 3.0)
 
-    # Contiguous urban districts favor LED retrofits. Keep a separate sodium
-    # population along expressways and in more isolated settlements.
     expressway = rcls in ("motorway", "trunk")
     local = rcls in ("residential", "tertiary", "unclassified")
-    score = f + 0.46 * urban + 0.36 * (repl - 0.5)
-    score -= 0.42 if expressway else 0.14 if local else 0.0
+    # Street/lamp-level variation + urban density lead; regional drift stays subtle (no camo blobs)
+    score = f + 0.34 * urban + 0.76 * (repl - 0.5)
+    score -= 0.36 if expressway else 0.16 if local else -0.04
     col = np.empty((len(mx), 3), dtype=np.float32)
     col[:] = COLOR_NEUTRAL_LED
-    col[score < 0.09] = COLOR_WARM_GOLD
-    col[score < -0.16] = COLOR_HPS_DEEP
-    col[(score > 0.33) & (repl > 0.46)] = COLOR_COOL_LED
+    col[score < 0.06] = COLOR_WARM_GOLD
+    col[(score < -0.18) | (repl < 0.04)] = COLOR_HPS_DEEP
+    col[(score > 0.30) & (repl > 0.45)] = COLOR_COOL_LED
     return col
 
 
@@ -626,8 +630,9 @@ def render_point_emitters(
         bflux = ((facade_boost + large_comm + unclass_large + small_glow) * area_scale).astype(
             np.float32
         )
-        # Discrete lamp family selection for buildings
-        bzone = _neighborhood_field(bmx, bmy, scale_m=4600.0)
+        # Feature-driven lamp family selection for buildings (per-building mix + subtle drift, no camo blobs)
+        bzone = _neighborhood_field(bmx, bmy, scale_m=7500.0)
+        hb_col = _hash01(bmx, bmy, 8.7)
         is_cool_b = (
             (is_trans > 0.5)
             | (is_campus > 0.5)
@@ -635,7 +640,7 @@ def render_point_emitters(
             | ((facade_boost > 0.8) & (hb > 0.45))
             | is_unk_node
         )
-        is_neutral_b = (~is_cool_b) & ((bzone > -0.23) | (is_ind > 0.5))
+        is_neutral_b = (~is_cool_b) & ((hb_col + 0.14 * bzone > 0.42) | (is_ind > 0.5))
         bcol = np.empty((len(bmx), 3), dtype=np.float32)
         bcol[:] = COLOR_WARM_GOLD
         bcol[is_neutral_b] = COLOR_NEUTRAL_LED
