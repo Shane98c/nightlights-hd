@@ -35,16 +35,17 @@ COLOR_NEUTRAL_LED = _norm_luma((1.00, 0.97, 0.90))
 COLOR_COOL_LED = _norm_luma((0.78, 0.92, 1.00))
 COLOR_FLARE = _norm_luma((1.00, 0.38, 0.05))  # 1900K gas flare
 
-# Rebalanced road emitter priors: ~2:1 arterial-to-residential flux/km so urban
-# neighborhoods read as rich luminous fabric rather than dim fill between neon highways.
+# Empirically calibrated road emitter priors (from 11-city homography-locked ISS regression):
+# arterials > expressways > local streets so urban neighborhoods & avenues lead while
+# outer ring motorways stay realistic.
 ROAD_LAMP_SPEC: dict[str, tuple[float, float]] = {
     # class: (spacing_m, flux_per_lamp)
     "motorway": (48.0, 0.34),
-    "trunk": (44.0, 0.34),
-    "primary": (36.0, 0.42),
-    "secondary": (42.0, 0.34),
-    "tertiary": (48.0, 0.27),
-    "residential": (50.0, 0.24),
+    "trunk": (44.0, 0.36),
+    "primary": (34.0, 0.46),
+    "secondary": (40.0, 0.36),
+    "tertiary": (48.0, 0.26),
+    "residential": (50.0, 0.23),
     "unclassified": (66.0, 0.14),
 }
 
@@ -221,6 +222,7 @@ def render_point_emitters(
     exposure: float = 1.85,
     radiance_nw: np.ndarray | None = None,
     valid_mask: np.ndarray | None = None,
+    infrastructure_parquet: Path | None = None,
 ) -> np.ndarray:
     """Render radiance-conserving discrete night lights as uint8 straight-RGBA (H, W, 4).
 
@@ -447,8 +449,9 @@ def render_point_emitters(
             jmy = s_my[fi]
             # Mean of top-2 incident weights (completely independent of Parquet row order!)
             top2_wt = 0.5 * (s_wt[fi] + s_wt[fi + 1])
+            # Balanced intersection highlight (captures Paris plazas & East-Asian crossings without over-spiking suburban grids)
             jdeg = np.minimum(cnt, 8).astype(np.float32)
-            jflux = (top2_wt * (0.35 + 0.16 * jdeg) * area_scale).astype(np.float32)
+            jflux = (top2_wt * (0.24 + 0.12 * jdeg) * area_scale).astype(np.float32)
             jzone = _neighborhood_field(jmx, jmy, scale_m=4600.0)
             jcool = ((jzone > -0.28) | (_hash01(jmx, jmy, 4.0) > 0.72))[:, None]
             jcol = np.where(jcool, COLOR_COOL_LED, COLOR_WARM_GOLD).astype(np.float32)
@@ -566,18 +569,17 @@ def render_point_emitters(
             (is_res == 0) & (is_comm == 0) & (is_campus == 0) & (is_ind == 0) & (is_trans == 0)
         ).astype(np.float32)
 
-        # Saturating facade height response: commercial/campus/transit towers (>18m) and true
-        # residential high-rises (>32m) emit upward facade glow; 5-6 story mid-rise
-        # apartment roofs (e.g. Haussmann Paris) stay dark from nadir.
+        # Saturating facade height response: downtown skyscraper glow (balanced for untagged global skylines)
         h_thresh = np.where((is_comm > 0.5) | (is_campus > 0.5) | (is_trans > 0.5), 18.0, 32.0)
         facade_boost = (
-            np.sqrt(area / 400.0) * np.log1p(np.maximum(height_m - h_thresh, 0.0) / 25.0) * 1.15
+            np.sqrt(area / 400.0) * np.log1p(np.maximum(height_m - h_thresh, 0.0) / 25.0) * 0.85
         )
-        # Ground & roof illumination: 24/7 transit/hospitals/universities/industrial plants
-        # shine brighter late at night than shuttered retail storefronts or garages.
-        comm_wt = np.where(is_retail > 0.5, 0.55, 0.80)
+        # Empirically calibrated ground & roof illumination (11-city ISS regression):
+        # 24/7 hospitals/universities (1.75), offices (1.25), industrial plants (1.35) & transit
+        # terminals (2.80) outshine shuttered late-night retail storefronts (0.60).
+        comm_wt = np.where(is_retail > 0.5, 0.60, 1.25)
         large_comm = (
-            is_comm * comm_wt + is_campus * 1.25 + is_ind * 1.05 + is_trans * 2.8
+            is_comm * comm_wt + is_campus * 1.75 + is_ind * 1.35 + is_trans * 2.80
         ) * np.sqrt(area / 600.0)
         # Smooth area ramp strictly for untagged footprints (no hard 1200 m^2 cliff!)
         unk_large_ramp = np.clip((area - 500.0) / 1500.0, 0.0, 1.0)
@@ -648,7 +650,7 @@ def render_point_emitters(
         if gx1 < west or gx0 > east or gy1 < south or gy0 > north:
             continue
         is_port = lcls in PORT_YARD_CLASSES
-        step_m = 90.0 if is_port else 120.0
+        step_m = 72.0 if is_port else 80.0
         # Anchor grid to global integer coordinates in Mercator so adjacent tile blocks match 100%!
         step_3857 = step_m / max(cos_lat, 0.25)
         b_minx = max(minx, (gx0 / 180.0) * ORIGIN_SHIFT)
@@ -687,18 +689,33 @@ def render_point_emitters(
         mmx, mmy = px_m[inside], py_m[inside]
         hm = _hash01(mmx, mmy, 9.0)
         is_rail = lcls == "railway"
+        loc_mv = _sample_grid_at_mercator(v_obs, mmx, mmy, bounds_3857)
         if is_rail:
             # Only light genuinely bright urban rail freight/classification yards, never dark tracks
-            loc_mv = _sample_grid_at_mercator(v_obs, mmx, mmy, bounds_3857)
-            keep = (hm > 0.58) & (loc_mv > 12.0)
+            keep = (hm > 0.42) & (loc_mv > 12.0)
         else:
-            keep = hm > (0.25 if is_port else 0.52)
+            # High-VIIRS (>60 nW) container ports & 24/7 floodlit industrial yards get dense
+            # high-mast lighting while quiet suburban warehouses stay sparse.
+            thresh = np.where(loc_mv > 60.0, 0.16, 0.24 if is_port else 0.42)
+            keep = hm > thresh
         if not np.any(keep):
             continue
-        mmx, mmy, hm = mmx[keep], mmy[keep], hm[keep]
-        base_m = 2.05 if is_port else (1.05 if is_rail else 1.15)
+        mmx, mmy, hm, loc_mv = mmx[keep], mmy[keep], hm[keep], loc_mv[keep]
+        if is_rail:
+            base_m = np.full(len(hm), 1.85, dtype=np.float32)
+        elif is_port:
+            base_m = np.where(loc_mv > 60.0, 3.20, 2.50).astype(np.float32)
+        else:
+            base_m = np.where(loc_mv > 60.0, 2.75, 1.75).astype(np.float32)
         mfl = (base_m * (0.55 + 0.90 * hm) * area_scale).astype(np.float32)
-        mc = np.where((_hash01(mmx, mmy, 10.0) > 0.52)[:, None], COLOR_COOL_LED, COLOR_HPS_DEEP)
+        # Empirical ISS chromaticity: ports/industrial/rail yards are the coolest-white
+        # features on Earth (B/R = 0.90-0.94), with selective amber sodium masts.
+        h_mc = _hash01(mmx, mmy, 10.0)
+        mc = np.where(
+            (h_mc > 0.35)[:, None],
+            np.where((h_mc > 0.65)[:, None], COLOR_COOL_LED, COLOR_NEUTRAL_LED),
+            COLOR_HPS_DEEP,
+        )
         mast_mx.append(mmx)
         mast_my.append(mmy)
         mast_fl.append(mfl)
@@ -712,6 +729,146 @@ def render_point_emitters(
             np.concatenate(mast_col),
             bounds_3857,
         )
+
+    # ------------------------------------------------------------------
+    # 4b. World-Anchored Infrastructure: Airport Aprons/Gates, Piers, Tanks & Parking
+    #     (Empirically identified via 11-city homography-locked ISS regression!)
+    # ------------------------------------------------------------------
+    if infrastructure_parquet is not None and Path(infrastructure_parquet).exists():
+        inf_rows = con.execute(
+            f"""
+            SELECT wkb, iclass FROM read_parquet('{infrastructure_parquet}')
+            WHERE xmin <= {east} AND xmax >= {west} AND ymin <= {north} AND ymax >= {south}
+            """
+        ).fetchall()
+        inf_mx, inf_my, inf_fl, inf_col = [], [], [], []
+        for wkb, icls in inf_rows:
+            geom = shapely.from_wkb(bytes(wkb))
+            if geom is None or geom.is_empty:
+                continue
+            gtype = geom.geom_type
+            if gtype == "Point":
+                if icls == "airport_gate":
+                    pmx, pmy = _lonlat_to_mercator_vec(
+                        np.array([geom.x], dtype=np.float64),
+                        np.array([geom.y], dtype=np.float64),
+                    )
+                    inf_mx.append(pmx)
+                    inf_my.append(pmy)
+                    inf_fl.append(np.array([1.45 * area_scale], dtype=np.float32))
+                    inf_col.append(COLOR_COOL_LED[None, :].astype(np.float32))
+                continue
+            if gtype in ("LineString", "MultiLineString") and icls in ("pier", "quay"):
+                parts = list(geom.geoms) if hasattr(geom, "geoms") else [geom]
+                for part in parts:
+                    coords = np.asarray(part.coords, dtype=np.float64)
+                    if len(coords) < 2:
+                        continue
+                    loc_cos = math.cos(math.radians(float(coords[:, 1].mean())))
+                    seglen = np.hypot(
+                        np.diff(coords[:, 0]) * 111320.0 * loc_cos,
+                        np.diff(coords[:, 1]) * 111320.0,
+                    )
+                    tot = float(seglen.sum())
+                    if tot < 20.0:
+                        continue
+                    n_pts = max(1, int(round(tot / 55.0)))
+                    cum = np.concatenate(([0.0], np.cumsum(seglen)))
+                    d_pts = np.linspace(0.5 / n_pts, 1.0 - 0.5 / n_pts, n_pts) * tot
+                    mx_p, my_p = _lonlat_to_mercator_vec(
+                        np.interp(d_pts, cum, coords[:, 0]),
+                        np.interp(d_pts, cum, coords[:, 1]),
+                    )
+                    loc_pv = _sample_grid_at_mercator(v_obs, mx_p, my_p, bounds_3857)
+                    keep_p = loc_pv > 8.0
+                    if not np.any(keep_p):
+                        continue
+                    mx_p, my_p = mx_p[keep_p], my_p[keep_p]
+                    inf_mx.append(mx_p)
+                    inf_my.append(my_p)
+                    inf_fl.append(np.full(len(mx_p), 1.45 * area_scale, dtype=np.float32))
+                    inf_col.append(
+                        np.broadcast_to(COLOR_COOL_LED, (len(mx_p), 3)).astype(np.float32).copy()
+                    )
+                continue
+            if gtype not in ("Polygon", "MultiPolygon"):
+                continue
+            gx0, gy0, gx1, gy1 = geom.bounds
+            if gx1 < west or gx0 > east or gy1 < south or gy0 > north:
+                continue
+            is_apron = icls == "apron"
+            is_park = icls == "parking"
+            is_tank_pier = icls in ("pier", "quay", "storage_tank")
+            if not (is_apron or is_park or is_tank_pier):
+                continue
+            step_m = 65.0 if is_apron else (60.0 if is_tank_pier else 75.0)
+            step_3857 = step_m / max(cos_lat, 0.25)
+            b_minx = max(minx, (gx0 / 180.0) * ORIGIN_SHIFT)
+            b_maxx = min(maxx, (gx1 / 180.0) * ORIGIN_SHIFT)
+            b_miny = max(
+                miny,
+                math.log(math.tan((90.0 + max(gy0, -85.0)) * math.pi / 360.0))
+                * (ORIGIN_SHIFT / math.pi),
+            )
+            b_maxy = min(
+                maxy,
+                math.log(math.tan((90.0 + min(gy1, 85.0)) * math.pi / 360.0))
+                * (ORIGIN_SHIFT / math.pi),
+            )
+            ix0, ix1 = int(math.floor(b_minx / step_3857)), int(math.ceil(b_maxx / step_3857))
+            iy0, iy1 = int(math.floor(b_miny / step_3857)), int(math.ceil(b_maxy / step_3857))
+            if ix1 <= ix0 or iy1 <= iy0 or (ix1 - ix0) * (iy1 - iy0) > 25000:
+                continue
+            xs_m = (np.arange(ix0, ix1, dtype=np.float64) + 0.5) * step_3857
+            ys_m = (np.arange(iy0, iy1, dtype=np.float64) + 0.5) * step_3857
+            xx_m, yy_m = np.meshgrid(xs_m, ys_m)
+            px_m, py_m = xx_m.ravel(), yy_m.ravel()
+            px_m = px_m + (_hash01(px_m, py_m, 16.0) - 0.5) * (step_3857 * 0.55)
+            py_m = py_m + (_hash01(px_m, py_m, 17.0) - 0.5) * (step_3857 * 0.55)
+            pts_lon = (px_m / ORIGIN_SHIFT) * 180.0
+            pts_lat = (
+                180.0 / math.pi * (2.0 * np.arctan(np.exp((py_m / ORIGIN_SHIFT) * math.pi)) - math.pi / 2.0)
+            )
+            inside = shapely.contains(geom, shapely.points(pts_lon, pts_lat))
+            if not np.any(inside):
+                continue
+            imx, imy = px_m[inside], py_m[inside]
+            hi = _hash01(imx, imy, 18.0)
+            loc_iv = _sample_grid_at_mercator(v_obs, imx, imy, bounds_3857)
+            if is_park:
+                # Gate surface parking lots by real VIIRS so unlit park trailheads stay dark
+                keep_i = (hi > 0.38) & (loc_iv > 10.0)
+            elif is_apron:
+                # Major commercial hubs (VIIRS > 45 nW) get full floodlit apron density;
+                # quiet regional/GA aprons stay subtle and unlit strips stay dark.
+                keep_i = (hi > np.where(loc_iv > 45.0, 0.18, 0.48)) & (loc_iv > 8.0)
+            else:
+                keep_i = (hi > 0.30) & (loc_iv > 8.0)
+            if not np.any(keep_i):
+                continue
+            imx, imy, hi, loc_iv = imx[keep_i], imy[keep_i], hi[keep_i], loc_iv[keep_i]
+            if is_apron:
+                base_i = np.where(loc_iv > 45.0, 1.95, 1.05).astype(np.float32)
+            else:
+                base_i = np.full(len(hi), 1.75 if is_tank_pier else 1.55, dtype=np.float32)
+            ifl = (base_i * (0.55 + 0.85 * hi) * area_scale).astype(np.float32)
+            if is_apron or is_tank_pier:
+                ic = np.where((_hash01(imx, imy, 19.0) > 0.30)[:, None], COLOR_COOL_LED, COLOR_NEUTRAL_LED)
+            else:
+                ic = np.where((_hash01(imx, imy, 19.0) > 0.45)[:, None], COLOR_NEUTRAL_LED, COLOR_WARM_GOLD)
+            inf_mx.append(imx)
+            inf_my.append(imy)
+            inf_fl.append(ifl)
+            inf_col.append(ic.astype(np.float32))
+        if inf_mx:
+            _splat_points(
+                hdr_prior,
+                np.concatenate(inf_mx),
+                np.concatenate(inf_my),
+                np.concatenate(inf_fl),
+                np.concatenate(inf_col),
+                bounds_3857,
+            )
 
     # ------------------------------------------------------------------
     # 5. Bounded Local Radiance Conservation in Linear Physical nW/cm^2/sr

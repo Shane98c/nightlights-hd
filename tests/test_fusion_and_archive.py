@@ -225,3 +225,58 @@ def test_lamp_families_preserve_flux_and_vary_with_district_and_road() -> None:
     np.testing.assert_array_equal(
         city[200:500], _select_discrete_lamp_colors(x[200:500], y[200:500], "primary", dense[200:500])
     )
+
+
+def test_infrastructure_lights_apron_and_gates_but_gates_rural_parking(tmp_path: Path) -> None:
+    """Airport aprons/gates light up brightly while low-VIIRS trailhead parking & runways stay dark."""
+    b_path = tmp_path / "b.parquet"
+    p_path = tmp_path / "p.parquet"
+    r_path = tmp_path / "r.parquet"
+    l_path = tmp_path / "l.parquet"
+    i_path = tmp_path / "i.parquet"
+
+    con = duckdb.connect()
+    con.execute(
+        f"""
+        COPY (SELECT 0.0 AS lon, 0.0 AS lat, 1.0 AS area_m2, 1.0 AS height_m, '' AS subtype, '' AS bclass WHERE FALSE) TO '{b_path}' (FORMAT PARQUET);
+        COPY (SELECT 0.0 AS lon, 0.0 AS lat, '' AS category, 0.0 AS confidence WHERE FALSE) TO '{p_path}' (FORMAT PARQUET);
+        COPY (SELECT NULL::BLOB AS wkb, '' AS class WHERE FALSE) TO '{r_path}' (FORMAT PARQUET);
+        COPY (SELECT NULL::BLOB AS wkb, '' AS subtype, '' AS lclass WHERE FALSE) TO '{l_path}' (FORMAT PARQUET);
+        """
+    )
+    apron = shapely.box(-122.390, 37.615, -122.380, 37.625)
+    gate = shapely.Point(-122.385, 37.620)
+    rural_park = shapely.box(-122.450, 37.615, -122.440, 37.625)
+    rows = [
+        (shapely.to_wkb(apron), "airport", "apron", "Polygon", *apron.bounds),
+        (shapely.to_wkb(gate), "airport", "airport_gate", "Point", *gate.bounds),
+        (shapely.to_wkb(rural_park), "transit", "parking", "Polygon", *rural_park.bounds),
+    ]
+    con.execute(
+        "CREATE TABLE inf (wkb BLOB, subtype VARCHAR, iclass VARCHAR, gtype VARCHAR, xmin DOUBLE, ymin DOUBLE, xmax DOUBLE, ymax DOUBLE)"
+    )
+    con.executemany("INSERT INTO inf VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
+    con.execute(f"COPY inf TO '{i_path}' (FORMAT PARQUET)")
+
+    minx, miny = lonlat_to_mercator(-122.46, 37.59)
+    maxx, maxy = lonlat_to_mercator(-122.36, 37.65)
+    # Left half: dim rural VIIRS (3 nW, below 10 nW parking gate); right half: bright airport (120 nW)
+    rad = np.full((160, 200), 3.0, dtype=np.float32)
+    rad[:, 100:] = 120.0
+
+    rgba = render_point_emitters(
+        (minx, miny, maxx, maxy),
+        200,
+        160,
+        None,
+        b_path,
+        p_path,
+        r_path,
+        l_path,
+        radiance_nw=rad,
+        infrastructure_parquet=i_path,
+    )
+    # Dim rural parking lot on the left stays unlit (0 alpha); bright airport apron/gate on the right shines!
+    assert int(rgba[:, :60, 3].max()) == 0
+    assert int(rgba[:, 130:, 3].max()) > 200
+

@@ -115,6 +115,7 @@ def process_emitters_block(
         exposure=exposure,
         radiance_nw=rad_nw,
         valid_mask=valid_mask,
+        infrastructure_parquet=ov.infrastructure,
     )
     rgba = rgba_full[margin_px : margin_px + core_h, margin_px : margin_px + core_w]
 
@@ -380,8 +381,9 @@ def cmd_build(args: argparse.Namespace) -> int:
                         chunk_ov.places,
                         chunk_ov.roads,
                         chunk_ov.landuse,
+                        chunk_ov.infrastructure,
                     ):
-                        if p.exists():
+                        if p is not None and p.exists():
                             p.unlink()
                 else:
                     ov_local = OvertureFetcher(

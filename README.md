@@ -14,7 +14,8 @@ Standard global nighttime lights from NASA/NOAA **VIIRS Day/Night Band** (`VNP46
    - **Streetlamps & intersections:** jittered discrete lamps spaced along surface road segments (`motorway` through `residential`, filtering out `is_tunnel` and `is_under_construction` segments so underwater/underground tunnels never glow across bays or runways) with correlated corridor lighting, camera-balanced unit-luminance lamp families (2300K HPS, 2900K warm gold, 3900K neutral LED, 5200K cool LED) selected by local urban density and road hierarchy, and order-invariant top-2 weighted intersection clusters.
    - **Commercial POIs (`places`):** exact category matching with 25 m colocated-tenant deduplication so dense multi-tenant skyscrapers don't blow out into white blobs.
    - **Buildings (`buildings`):** commercial/transit towers (`>18 m`) and tall residential high-rises (`>32 m`) emit saturating upward facade glow while 5–6 story residential roofs (such as Haussmann Paris), airport runways, parks, and golf courses stay dark from nadir.
-   - **Ports & industrial yards (`base/land_use`):** world-anchored Mercator floodlight mast grids (seam-free across tile boundaries) inside ports and industrial yards.
+   - **Ports, rail yards & industrial hubs (`base/land_use`):** world-anchored Mercator floodlight mast grids (seam-free across tile boundaries) with VIIRS-adaptive high-mast density so 24/7 container terminals and refineries shine cool-white while quiet suburban warehouses stay restrained.
+   - **Airports, piers & parking (`base/infrastructure`):** world-anchored floodlights on airport aprons/gates, piers/quays, storage tanks, and VIIRS-gated surface parking lots—lighting terminals and container docks while keeping unlit runways and rural trailhead parking pitch dark.
 2. **Bounded local radiance conservation (`VNP46A4` linear `nW/cm²/sr`):** Every emitter's linear flux is conserved against real `float32` NASA Black Marble `VNP46A4` Collection 2.0 annual radiance via 2 damped VIIRS-scale iterations (`σ ≈ 220 m`, density-adaptive gain limits, support-weighted amplification, and hard dark-terrain gating guaranteeing `0.00%` dark-terrain leak). Isolated high-prominence unmapped VIIRS peaks (such as Permian/Bakken gas flares or offshore platforms) render as crisp 1900K pinpoint emitters.
 3. **Tight flight-altitude optical PSF, lossless overview pyramid & single-pass WebP:** Linear HDR RGB is convolved with a sharp pointillist PSF (`91%` core, `7.5%` halation, `1.5%` bright-hub skyglow), mapped through an urban-density-adaptive logarithmic curve with exact straight-alpha compositing, staged as lossless PNGs across `z0–z12` overviews (preventing multi-generation WebP chroma desaturation), and encoded to WebP once on PMTiles export.
 4. **Regional Overture chunking (`--overture-chunk-deg`):** Pending lit tile blocks are batched into geographic chunks (default `2°×2°`), skipping dark ocean/wilderness chunks on the native VIIRS grid before touching S3 and writing `xmin/ymin/xmax/ymax` columns for fast local DuckDB predicate pushdown across parallel worker processes (`--cleanup-chunk-cache` keeps disk usage bounded on CONUS/global builds).
@@ -23,11 +24,11 @@ An alternative `--mode dasymetric` (pure `VNP46A4` × ESA WorldCover 10 m, **CC-
 
 ## Global Validation
 
-Verified against north-up registered NASA ISS astronaut photography (`ISS-40`, `ISS-47`, `ISS-64`, `ISS-73`) and 30,000 ft airplane window photography across megacities, desert grids, historic European cores, dense deltas, and isolated small towns (`0.00%` dark-terrain leak across all benchmark sites and zero block seams across padded `z12` WebP PMTiles):
+Verified against **11 projective-homography-georeferenced NASA ISS astronaut photographs** (`6` calibration + `5` unseen holdout cities across North America, Europe, East Asia, South America, and the Nile Delta), **6 independently human-GCP-georeferenced Cities at Night (`CC-BY-4.0`) ISS scenes** (Las Vegas, Madrid, Prague, Fargo, SF Bay, Paris), and 30,000 ft airplane window photography (`0.00%` dark-terrain leak on Evanston WY and zero block seams across padded `z12` WebP PMTiles):
 
-![Global validation across Tokyo, Paris, Dubai, Rome, Chicago, São Paulo, Cairo/Nile Delta, and Evanston WY](docs/figures/02-global-iss-validation.png)
+![Global validation across homography-locked and human-GCP-georeferenced ISS photography](docs/figures/02-global-iss-validation.png)
 
-*Astronaut reference imagery courtesy of Earth Science and Remote Sensing Unit, NASA Johnson Space Center (`ISS040`, `ISS047`, `ISS064`, `ISS073`, Public Domain).*
+*Astronaut reference imagery courtesy of Earth Science and Remote Sensing Unit, NASA Johnson Space Center (`ISS030`, `ISS034`, `ISS040`, `ISS064`, `ISS068`, `ISS072`, `ISS073`, Public Domain), with human ground-control points from [Cities at Night](https://zenodo.org/records/7686421) (`CC-BY-4.0`).*
 
 ### Known limitations
 
@@ -99,7 +100,7 @@ aws s3 cp dist/nightlights-hd-2025-z12.pmtiles \
 
 | Mode | Inputs | Output License |
 | --- | --- | --- |
-| `--mode emitters` (default) | NASA Black Marble `VNP46A4` (Public Domain) + Overture Maps (`buildings`, `places`, `transportation`, `land_use`) | **ODbL-1.0** (contains OSM-derived Overture features) |
+| `--mode emitters` (default) | NASA Black Marble `VNP46A4` (Public Domain) + Overture Maps (`buildings`, `places`, `transportation`, `land_use`, `infrastructure`) | **ODbL-1.0** (contains OSM-derived Overture features) |
 | `--mode dasymetric` | NASA Black Marble `VNP46A4` (Public Domain) + ESA WorldCover 2021 10 m (`CC-BY-4.0`) | **CC-BY-4.0** |
 
 Code in this repository is licensed under the **MIT License**.

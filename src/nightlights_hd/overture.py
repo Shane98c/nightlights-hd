@@ -21,12 +21,24 @@ ROAD_CLASSES = (
 )
 
 
+INFRASTRUCTURE_CLASSES = (
+    "apron",
+    "airport_gate",
+    "pier",
+    "quay",
+    "storage_tank",
+    "parking",
+    "platform",
+)
+
+
 @dataclass(frozen=True)
 class OvertureBlockCache:
     buildings: Path
     places: Path
     roads: Path
     landuse: Path
+    infrastructure: Path | None = None
 
 
 class OvertureFetcher:
@@ -68,11 +80,13 @@ class OvertureFetcher:
             p = self.prebuilt_prefix
             r_v2 = Path(f"{p}_roads_v2.parquet")
             r_path = r_v2 if r_v2.exists() else Path(f"{p}_roads.parquet")
+            i_path = Path(f"{p}_infrastructure.parquet")
             return OvertureBlockCache(
                 buildings=Path(f"{p}_buildings.parquet"),
                 places=Path(f"{p}_places.parquet"),
                 roads=r_path,
                 landuse=Path(f"{p}_landuse.parquet"),
+                infrastructure=i_path if i_path.exists() else None,
             )
 
         west, south, east, north = bbox
@@ -83,9 +97,16 @@ class OvertureFetcher:
         p_path = self.cache_dir / f"{key}_places.parquet"
         r_path = self.cache_dir / f"{key}_roads_v2.parquet"
         l_path = self.cache_dir / f"{key}_landuse.parquet"
+        i_path = self.cache_dir / f"{key}_infrastructure.parquet"
 
-        if b_path.exists() and p_path.exists() and r_path.exists() and l_path.exists():
-            return OvertureBlockCache(b_path, p_path, r_path, l_path)
+        if (
+            b_path.exists()
+            and p_path.exists()
+            and r_path.exists()
+            and l_path.exists()
+            and i_path.exists()
+        ):
+            return OvertureBlockCache(b_path, p_path, r_path, l_path, i_path)
 
         con = self._connect()
         s3 = f"s3://overturemaps-us-west-2/release/{self.release}"
@@ -201,4 +222,28 @@ class OvertureFetcher:
             )
             tmp.replace(l_path)
 
-        return OvertureBlockCache(b_path, p_path, r_path, l_path)
+        if not i_path.exists():
+            tmp = i_path.with_suffix(".parquet.part")
+            inf_sql = ", ".join(f"'{c}'" for c in INFRASTRUCTURE_CLASSES)
+            con.execute(
+                f"""
+                COPY (
+                  SELECT
+                    ST_AsWKB(geometry) AS wkb,
+                    COALESCE(subtype, 'unknown') AS subtype,
+                    COALESCE(class, 'unknown') AS iclass,
+                    ST_GeometryType(geometry) AS gtype,
+                    bbox.xmin AS xmin,
+                    bbox.ymin AS ymin,
+                    bbox.xmax AS xmax,
+                    bbox.ymax AS ymax
+                  FROM read_parquet('{s3}/theme=base/type=infrastructure/*', hive_partitioning=1)
+                  WHERE bbox.xmin <= {east} AND bbox.xmax >= {west}
+                    AND bbox.ymin <= {north} AND bbox.ymax >= {south}
+                    AND class IN ({inf_sql})
+                ) TO '{tmp}' (FORMAT PARQUET)
+                """
+            )
+            tmp.replace(i_path)
+
+        return OvertureBlockCache(b_path, p_path, r_path, l_path, i_path)
