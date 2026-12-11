@@ -15,7 +15,7 @@ from pathlib import Path
 import duckdb
 import numpy as np
 import shapely
-from scipy.ndimage import gaussian_filter, maximum_filter
+from scipy.ndimage import gaussian_filter, maximum_filter, uniform_filter
 
 from .tiling import ORIGIN_SHIFT
 from .viirs import inverse_tonemap_radiance
@@ -28,11 +28,11 @@ def _norm_luma(rgb: tuple[float, float, float]) -> np.ndarray:
     return (arr / max(y, 1e-6)).astype(np.float32)
 
 
-# Unit-luminance linear RGB lamp families (rich photographic gold/amber & crisp ivory/cool LED)
-COLOR_HPS_DEEP = _norm_luma((1.00, 0.52, 0.12))  # 2300K rich HPS golden-amber
-COLOR_WARM_GOLD = _norm_luma((1.00, 0.72, 0.30))  # 2900K warm golden LED
-COLOR_NEUTRAL_LED = _norm_luma((1.00, 0.92, 0.78))  # 3900K crisp ivory-white LED
-COLOR_COOL_LED = _norm_luma((0.86, 0.95, 1.00))  # 5200K crisp cool-white commercial LED
+# Camera-balanced lamp approximations. VIIRS measures brightness, not spectrum.
+COLOR_HPS_DEEP = _norm_luma((1.00, 0.57, 0.21))
+COLOR_WARM_GOLD = _norm_luma((1.00, 0.81, 0.54))
+COLOR_NEUTRAL_LED = _norm_luma((1.00, 0.97, 0.90))
+COLOR_COOL_LED = _norm_luma((0.78, 0.92, 1.00))
 COLOR_FLARE = _norm_luma((1.00, 0.38, 0.05))  # 1900K gas flare
 
 # Rebalanced road emitter priors: ~5.5:1 primary-to-residential flux/km instead of 19:1
@@ -125,6 +125,7 @@ def _select_discrete_lamp_colors(
     mx: np.ndarray,
     my: np.ndarray,
     rcls: str,
+    urban: np.ndarray,
 ) -> np.ndarray:
     """Assign discrete coherent lamp families per district/corridor (avoids beige averaging)."""
     zone = _neighborhood_field(mx, my, scale_m=4600.0, phase=0.0)
@@ -132,31 +133,17 @@ def _select_discrete_lamp_colors(
     f = 0.72 * zone + 0.28 * sub
     repl = _hash01(mx, my, 3.0)
 
-    n = len(mx)
-    col = np.empty((n, 3), dtype=np.float32)
-    if rcls in ("motorway", "trunk", "primary"):
-        # Major corridors: distinctly warm-gold HPS OR crisp neutral/cool LED by district
-        is_cool = (f > 0.22) | (repl > 0.88)
-        is_deep = (f < -0.35) & (~is_cool)
-        col[:] = COLOR_WARM_GOLD
-        col[is_deep] = COLOR_HPS_DEEP
-        col[is_cool] = COLOR_NEUTRAL_LED
-        ultra_cool = is_cool & (repl > 0.72)
-        col[ultra_cool] = COLOR_COOL_LED
-    elif rcls == "secondary":
-        is_led = (f > 0.30) | (repl > 0.90)
-        is_deep = (f < -0.15) & (~is_led)
-        col[:] = COLOR_WARM_GOLD
-        col[is_deep] = COLOR_HPS_DEEP
-        col[is_led] = COLOR_NEUTRAL_LED
-    else:
-        # Residential / local streets: strong amber-gold & warm-gold neighborhoods, with
-        # distinct modern LED-retrofitted subdivisions instead of muddy 50/50 blending
-        is_led = (f > 0.42) | (repl > 0.93)
-        is_warm = (f > -0.10) & (~is_led)
-        col[:] = COLOR_HPS_DEEP
-        col[is_warm] = COLOR_WARM_GOLD
-        col[is_led] = COLOR_NEUTRAL_LED
+    # Contiguous urban districts favor LED retrofits. Keep a separate sodium
+    # population along expressways and in more isolated settlements.
+    expressway = rcls in ("motorway", "trunk")
+    local = rcls in ("residential", "tertiary", "unclassified")
+    score = f + 0.46 * urban + 0.36 * (repl - 0.5)
+    score -= 0.42 if expressway else 0.14 if local else 0.0
+    col = np.empty((len(mx), 3), dtype=np.float32)
+    col[:] = COLOR_NEUTRAL_LED
+    col[score < 0.09] = COLOR_WARM_GOLD
+    col[score < -0.16] = COLOR_HPS_DEEP
+    col[(score > 0.33) & (repl > 0.46)] = COLOR_COOL_LED
     return col
 
 
@@ -274,6 +261,12 @@ def render_point_emitters(
     # True physical inverse-area scaling (flux/m^2 invariant to pixel size & aspect ratio)
     area_scale = (30.0 * 30.0) / max(dx_m * dy_m, 36.0)
 
+    # Fraction of the surrounding 4 km square with sustained night lighting.
+    # Cap the radius at high latitudes to leave room for smoothing inside
+    # the 96-pixel tile halo. Never normalize against the viewport.
+    footprint = tuple(2 * min(68, round(2000 / max(step, 6.0))) + 1 for step in (dy_m, dx_m))
+    urban = uniform_filter(np.clip((v_obs - 5.0) / 15.0, 0.0, 1.0), size=footprint)
+
     hdr_prior = np.zeros((height, width, 3), dtype=np.float32)
     con = duckdb.connect()
     con.execute("INSTALL spatial; LOAD spatial;")
@@ -377,16 +370,35 @@ def render_point_emitters(
 
             h1 = _hash01(mx, my, 1.0)
             h2 = _hash01(mx, my, 2.0)
-            keep = corridor_on & (h1 < lit_prob)
+            # Leave gaps between runs of lamps, especially on local streets.
+            # Bright urban expressways (loc_v >= 20 nW) stay more continuous like real
+            # multi-lane ring roads (Paris Périphérique, Dubai Sheikh Zayed), while dim
+            # rural highways retain realistic dark stretches.
+            if rcls in ("residential", "unclassified", "tertiary"):
+                duty = 0.62
+            elif rcls in ("motorway", "trunk"):
+                duty = 0.82 + 0.14 * np.clip((loc_v - 14.0) / 16.0, 0.0, 1.0)
+            else:
+                duty = 0.82
+            keep = corridor_on & (h1 < lit_prob * duty)
             if not np.any(keep):
                 continue
             mx, my, h2 = mx[keep], my[keep], h2[keep]
-            # Smoothly taper dim rural road flux so highways don't overpower small villages
+            # Smoothly taper dim rural road flux so highways don't overpower small villages,
+            # while letting genuinely bright urban multi-lane expressways shine cleanly.
             loc_v_k = loc_v[keep]
-            rural_damp = np.clip(loc_v_k / 14.0, 0.22, 1.0) if rcls in ("motorway", "trunk", "primary") else 1.0
-            jitter = 0.45 + 1.10 * h2
+            if rcls in ("motorway", "trunk"):
+                rural_damp = np.clip(loc_v_k / 14.0, 0.22, 1.0) * (
+                    1.0 + 0.55 * np.clip((loc_v_k - 18.0) / 28.0, 0.0, 1.0)
+                )
+            elif rcls == "primary":
+                rural_damp = np.clip(loc_v_k / 14.0, 0.22, 1.0)
+            else:
+                rural_damp = 1.0
+            jitter = 0.24 + 1.50 * h2**2
             fl = (base_flux * jitter * rural_damp * area_scale).astype(np.float32)
-            col = _select_discrete_lamp_colors(mx, my, rcls)
+            district = _sample_grid_at_mercator(urban, mx, my, bounds_3857)
+            col = _select_discrete_lamp_colors(mx, my, rcls, district)
 
             lamp_mx_list.append(mx)
             lamp_my_list.append(my)
@@ -432,8 +444,8 @@ def render_point_emitters(
             jdeg = np.minimum(cnt, 8).astype(np.float32)
             jflux = (top2_wt * (0.35 + 0.16 * jdeg) * area_scale).astype(np.float32)
             jzone = _neighborhood_field(jmx, jmy, scale_m=4600.0)
-            jcool = ((jzone > 0.18) | (_hash01(jmx, jmy, 4.0) > 0.72))[:, None]
-            jcol = np.where(jcool, COLOR_NEUTRAL_LED, COLOR_WARM_GOLD).astype(np.float32)
+            jcool = ((jzone > -0.28) | (_hash01(jmx, jmy, 4.0) > 0.72))[:, None]
+            jcol = np.where(jcool, COLOR_COOL_LED, COLOR_WARM_GOLD).astype(np.float32)
             _splat_points(hdr_prior, jmx, jmy, jflux, jcol, bounds_3857)
 
     # ------------------------------------------------------------------
@@ -535,9 +547,12 @@ def render_point_emitters(
             np.float32
         )
 
-        # Saturating facade height response: tall offices stay genuinely lit without 45x centroid blowup
+        # Saturating facade height response: commercial/transit towers (>18m) and true
+        # residential high-rises (>32m) emit upward facade glow; 5-6 story mid-rise
+        # apartment roofs (e.g. Haussmann Paris) stay dark from nadir.
+        h_thresh = np.where((is_comm > 0.5) | (is_trans > 0.5), 18.0, 32.0)
         facade_boost = (
-            np.sqrt(area / 400.0) * np.log1p(np.maximum(height_m - 12.0, 0.0) / 25.0) * 1.15
+            np.sqrt(area / 400.0) * np.log1p(np.maximum(height_m - h_thresh, 0.0) / 25.0) * 1.15
         )
         # Commercial / industrial / transit ground & roof illumination
         large_comm = (is_comm * 0.95 + is_ind * 0.65 + is_trans * 2.8) * np.sqrt(area / 600.0)
@@ -552,7 +567,7 @@ def render_point_emitters(
         small_glow = np.where(
             is_unk_node,
             0.55 + 0.65 * _hash01(bmx, bmy, 8.0),
-            np.where(is_small & (hb > 0.74), 0.065 * (0.4 + hb), 0.0),
+            np.where(is_small & (hb > 0.82), 0.065 * (0.4 + hb), 0.0),
         )
 
         bflux = ((facade_boost + large_comm + unclass_large + small_glow) * area_scale).astype(
@@ -566,7 +581,7 @@ def render_point_emitters(
             | ((facade_boost > 0.8) & (hb > 0.45))
             | is_unk_node
         )
-        is_neutral_b = (~is_cool_b) & ((bzone > 0.25) | (is_ind > 0.5))
+        is_neutral_b = (~is_cool_b) & ((bzone > -0.23) | (is_ind > 0.5))
         bcol = np.empty((len(bmx), 3), dtype=np.float32)
         bcol[:] = COLOR_WARM_GOLD
         bcol[is_neutral_b] = COLOR_NEUTRAL_LED
@@ -682,16 +697,17 @@ def render_point_emitters(
     hdr *= dark_gate[..., None]
 
     # Two damped, bounded Richardson-Lucy-style radiance conservation steps
+    gain_limit = 4.5 - 1.3 * urban
     for _ in range(2):
         e_luma = 0.2126 * hdr[..., 0] + 0.7152 * hdr[..., 1] + 0.0722 * hdr[..., 2]
         e_hat = gaussian_filter(e_luma, sigma=sig_viirs)
         # Local support confidence: only amplify where real mapped emitters exist
         support = e_hat / (e_hat + 1.8)
-        ratio = np.clip((v_obs + 0.35) / (e_hat + 0.35), 0.14, 4.5)
+        ratio = np.clip((v_obs + 0.35) / (e_hat + 0.35), 0.14, gain_limit)
         # Smooth the gain field at VIIRS scale so fine sub-pixel point contrast is 100% preserved!
         gain_raw = 1.0 + support * (ratio - 1.0)
         gain = gaussian_filter(gain_raw.astype(np.float32), sigma=(sig_viirs_y * 0.85, sig_viirs_x * 0.85))
-        hdr *= (np.clip(gain, 0.14, 4.5) ** 0.68)[..., None]
+        hdr *= (np.clip(gain, 0.14, gain_limit) ** 0.68)[..., None]
 
     # Re-apply hard dark gate after gain smoothing so coastlines & mountains stay 0.00% leak
     hdr *= dark_gate[..., None]
@@ -776,9 +792,9 @@ def render_point_emitters(
         ch = hdr[..., c]
         bright_excess = np.maximum(ch - 35.0, 0.0)
         out_hdr[..., c] = (
-            0.78 * gaussian_filter(ch, sigma=sig_core)
-            + 0.18 * gaussian_filter(ch, sigma=sig_mid)
-            + 0.04 * gaussian_filter(bright_excess, sigma=sig_sky)
+            0.91 * gaussian_filter(ch, sigma=sig_core)
+            + 0.075 * gaussian_filter(ch, sigma=sig_mid)
+            + 0.015 * gaussian_filter(bright_excess, sigma=sig_sky)
         )
 
     # ------------------------------------------------------------------
@@ -786,15 +802,18 @@ def render_point_emitters(
     #    Maps physical nW/cm^2/sr directly to display sRGB without double compression
     #    or faint-light alpha attenuation!
     # ------------------------------------------------------------------
-    scaled = out_hdr * (exposure / 1.85)
+    # Allow modest dark adaptation around isolated bright settlements.
+    # Taper it off both in continuous cities and along dim rural roads.
+    isolation = np.clip((0.80 - urban) / 0.45, 0.0, 1.0)
+    adaptation = 1.0 + isolation * np.clip((v_obs - 5.0) / 20.0, 0.0, 1.0)
+    scaled = out_hdr * (exposure / 1.85) * adaptation[..., None]
     lum = 0.2126 * scaled[..., 0] + 0.7152 * scaled[..., 1] + 0.0722 * scaled[..., 2]
 
-    # Photographic logarithmic response: faint residential (~2-15 nW) stays crisp & legible
-    # while bright urban cores (~150-500+ nW) roll smoothly into bright highlights
-    knee = 9.0
-    max_ref = 320.0
-    mapped_lum = np.log1p(np.maximum(lum, 0.0) / knee) / math.log1p(max_ref / knee)
-    mapped_lum = np.clip(mapped_lum, 0.0, 1.25)
+    # A steeper toe separates individual lamps from diffuse suburban fill.
+    # Retain sensitivity around isolated towns, with less gain for broad cities.
+    knee = 6.0 + 20.0 * urban
+    mapped_lum = np.log1p(lum / knee) / np.log1p(340.0 / knee)
+    mapped_lum = np.minimum(mapped_lum, 1.25)
 
     # Scale RGB proportionally to preserve rich lamp chromaticity across all midtones,
     # desaturating ONLY the most intense highlights (> 85 nW) gently toward white
@@ -805,7 +824,7 @@ def render_point_emitters(
     # Soft highlight shoulder (keeps peak <= 1.0 cleanly without hard channel clipping)
     disp = np.clip(disp / (1.0 + 0.25 * np.maximum(disp - 0.75, 0.0)), 0.0, 1.0)
     # Gentle contrast curve for crisp jet-black voids between lights
-    display_rgb = np.clip(disp, 0.0, 1.0) ** 1.08
+    display_rgb = np.clip(disp, 0.0, 1.0) ** 1.13
 
     # Exact straight-alpha contract: apply a gentle black-floor toe directly to displayed
     # brightness, then set alpha = max(display_rgb) and rgb = display_rgb / alpha so
@@ -815,6 +834,8 @@ def render_point_emitters(
     keep_f = np.clip((peak_d - toe) / np.maximum(peak_d, 1e-6), 0.0, 1.0)
     display_rgb = display_rgb * keep_f[..., None]
 
+    # Prevent optical spill and residual companions from crossing the noise floor.
+    display_rgb[v_obs <= 0.1] = 0.0
     alpha = np.clip(display_rgb.max(axis=-1), 0.0, 1.0)
     transparent = alpha < (2.0 / 255.0)
     rgba = np.empty((height, width, 4), dtype=np.uint8)

@@ -11,31 +11,31 @@ Standard global nighttime lights from NASA/NOAA **VIIRS Day/Night Band** (`VNP46
 `nightlights-hd` defaults to **physically-based discrete point-emitter synthesis (`--mode emitters`)**, calibrated directly against real airplane night photography (10,000–38,000 ft) and NASA ISS astronaut imagery:
 
 1. **Discrete linear-HDR light emitters (from Overture Maps on public AWS S3):**
-   - **Streetlamps & intersections:** jittered discrete lamps spaced along road segments (`motorway` through `residential`) with natural tree-canopy dropout, spatially coherent modern LED (3500K–5200K) vs. HPS sodium (2200K–2800K) neighborhoods, and brighter intersection clusters where segments meet.
-   - **Commercial POIs (`places`):** storefronts, gas stations, restaurants, plazas, hotels, and transit hubs emitting crisp warm/cool-white LED sparkles.
-   - **Buildings (`buildings`):** tall towers and airport terminals blaze bright white (while airport runways, parks, and golf courses stay pitch-black); residential roofs stay dark with sparse porch/yard pinpoints.
-   - **Ports & rail yards (`base/land_use`):** jittered floodlight mast grids inside ports/rail yards, with sparser perimeter yard lights on generic industrial warehouses.
-2. **VIIRS radiance gating & unmapped flare detection (~500 m):** Every emitter's linear flux is gated by real `float32` NASA Black Marble `VNP46A4` Collection 2.0 annual radiance (`log_knee=5.0, saturation_cap=400.0`, or zero-auth GIBS NOAA-21 for quick testing). Isolated high-prominence unmapped VIIRS peaks (such as Permian/Bakken gas flares or offshore platforms) are rendered as crisp 2000K pinpoint emitters without leaking city skyglow onto adjacent mountains or farmland.
-3. **Flight-altitude optical PSF & black-floor tone curve:** Linear HDR RGB is convolved with a tight scale-invariant PSF (`14 m` core, `38 m` halation, plus `115 m` atmospheric bloom gated strictly to intense bright hubs) and finished with per-channel Reinhard highlight rolloff and a clean black-floor alpha toe.
-4. **Regional Overture chunking (`--overture-chunk-deg`):** Pending lit tile blocks are batched into geographic chunks (default `2°×2°`), skipping dark ocean/wilderness chunks before touching S3 and writing `xmin/ymin/xmax/ymax` columns for fast local DuckDB predicate pushdown across parallel worker processes.
+   - **Streetlamps & intersections:** jittered discrete lamps spaced along road segments (`motorway` through `residential`) with correlated corridor lighting, camera-balanced unit-luminance lamp families (2300K HPS, 2900K warm gold, 3900K neutral LED, 5200K cool LED) selected by local urban density and road hierarchy, and order-invariant top-2 weighted intersection clusters.
+   - **Commercial POIs (`places`):** exact category matching with 25 m colocated-tenant deduplication so dense multi-tenant skyscrapers don't blow out into white blobs.
+   - **Buildings (`buildings`):** commercial/transit towers (`>18 m`) and tall residential high-rises (`>32 m`) emit saturating upward facade glow while 5–6 story residential roofs (such as Haussmann Paris), airport runways, parks, and golf courses stay dark from nadir.
+   - **Ports & industrial yards (`base/land_use`):** world-anchored Mercator floodlight mast grids (seam-free across tile boundaries) inside ports and industrial yards.
+2. **Bounded local radiance conservation (`VNP46A4` linear `nW/cm²/sr`):** Every emitter's linear flux is conserved against real `float32` NASA Black Marble `VNP46A4` Collection 2.0 annual radiance via 2 damped VIIRS-scale iterations (`σ ≈ 220 m`, density-adaptive gain limits, support-weighted amplification, and hard dark-terrain gating guaranteeing `0.00%` dark-terrain leak). Isolated high-prominence unmapped VIIRS peaks (such as Permian/Bakken gas flares or offshore platforms) render as crisp 1900K pinpoint emitters.
+3. **Tight flight-altitude optical PSF, lossless overview pyramid & single-pass WebP:** Linear HDR RGB is convolved with a sharp pointillist PSF (`91%` core, `7.5%` halation, `1.5%` bright-hub skyglow), mapped through an urban-density-adaptive logarithmic curve with exact straight-alpha compositing, staged as lossless PNGs across `z0–z12` overviews (preventing multi-generation WebP chroma desaturation), and encoded to WebP once on PMTiles export.
+4. **Regional Overture chunking (`--overture-chunk-deg`):** Pending lit tile blocks are batched into geographic chunks (default `2°×2°`), skipping dark ocean/wilderness chunks on the native VIIRS grid before touching S3 and writing `xmin/ymin/xmax/ymax` columns for fast local DuckDB predicate pushdown across parallel worker processes.
 
 An alternative `--mode dasymetric` (pure `VNP46A4` × ESA WorldCover 10 m, **CC-BY-4.0**) is also included for workflows that require avoiding ODbL road/building features.
 
-## Calibration & Stress Testing
+## Calibration & Global Validation
 
 ### Iterative calibration against real imagery
 
-Each rendering change was benchmarked directly against real NASA ISS-73 astronaut photography and 10,000–38,000 ft airplane window photos—removing VIIRS spillover onto mountain walls, tightening the PSF to keep residential yards and golf courses dark, introducing realistic LED vs. sodium neighborhood variation, and switching from 8-bit clipped GIBS tiles to `float32` annual `VNP46A4` radiance (`64 → 350+ nW/cm²/sr`):
+Each rendering pass was benchmarked directly against real NASA ISS astronaut photography (`ISS-40`, `ISS-47`, `ISS-64`, `ISS-73`) and 10,000–38,000 ft airplane window photos—moving from un-conserved `v4` through over-amber `v5` to `v6`'s balanced LED/HPS spectra, pointillist PSF, and mid-rise roof darkness:
 
-![Iterative calibration progression across four passes](docs/figures/02-calibration-progression.png)
+![Iterative calibration progression across Tokyo and Paris](docs/figures/02-calibration-progression.png)
 
-### Global stress tests
+### Global multi-continent validation
 
-Verified across desert basins, oilfields, steep snow-covered Alpine valleys, and dense non-US agricultural deltas (zero block seams across padded `z12` WebP PMTiles):
+Verified across megacities, desert grids, historic European cores, dense agricultural deltas, and isolated high-altitude small towns (`0.00%` dark-terrain leak across all 10 benchmark sites and zero block seams across padded `z12` WebP PMTiles):
 
-![Global stress tests across Las Vegas, Permian Basin, Innsbruck, and the Nile Delta](docs/figures/03-global-stress-tests.png)
+![Global validation across Dubai, Rome, Chicago, São Paulo, Nile Delta, and Evanston WY](docs/figures/03-global-stress-tests.png)
 
-*Astronaut reference imagery courtesy of Earth Science and Remote Sensing Unit, NASA Johnson Space Center (`ISS073`, Public Domain).*
+*Astronaut reference imagery courtesy of Earth Science and Remote Sensing Unit, NASA Johnson Space Center (`ISS040`, `ISS047`, `ISS064`, `ISS073`, Public Domain).*
 
 ### Known limitations
 

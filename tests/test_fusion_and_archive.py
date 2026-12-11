@@ -115,6 +115,17 @@ def test_point_emitters_lights_terminal_and_keeps_runway_and_dark_viirs_clear(
     # Lit terminal / port / motorway zone shines brightly
     assert int(rgba[:, 80:, 3].max()) > 200
 
+    # Put a dark pixel directly under the terminal's optical footprint.
+    peak = np.unravel_index(rgba[..., 3].argmax(), rgba.shape[:2])
+    radiance = np.full(viirs.shape, 100.0, dtype=np.float32)
+    radiance[peak] = 0.59
+    gated = render_point_emitters(
+        (minx, miny, maxx, maxy), 200, 160, None, b_path, p_path, r_path, l_path,
+        radiance_nw=radiance,
+    )
+    assert not gated[peak].any()
+    assert gated[..., 3].max() > 200
+
 
 def test_pmtiles_roundtrip_and_overviews(tmp_path: Path) -> None:
     stage = tmp_path / "stage.sqlite"
@@ -194,3 +205,23 @@ def test_exact_poi_categories_avoid_substring_collisions() -> None:
     assert "sport_or_fitness_facility" not in POI_EXACT_WEIGHTS
     assert "train_station" in POI_EXACT_WEIGHTS
     assert "port" in POI_EXACT_WEIGHTS
+
+
+def test_lamp_families_preserve_flux_and_vary_with_district_and_road() -> None:
+    from nightlights_hd.point_emitters import _select_discrete_lamp_colors
+
+    x = np.arange(0, 100_000, 37, dtype=np.float64)
+    y = x * 0.42
+    dense = np.ones_like(x)
+    city = _select_discrete_lamp_colors(x, y, "primary", dense)
+    town = _select_discrete_lamp_colors(x, y, "primary", 1 - dense)
+    freeway = _select_discrete_lamp_colors(x, y, "motorway", dense)
+    for lamps in (city, town, freeway):
+        np.testing.assert_allclose(lamps @ [0.2126, 0.7152, 0.0722], 1, atol=1e-6)
+    # Blue relative to red distinguishes LED districts from sodium corridors.
+    assert city[:, 2].mean() > max(town[:, 2].mean(), freeway[:, 2].mean())
+    assert np.any(city[:, 2] > city[:, 0])
+    assert np.any(city[:, 2] < 0.4 * city[:, 0])
+    np.testing.assert_array_equal(
+        city[200:500], _select_discrete_lamp_colors(x[200:500], y[200:500], "primary", dense[200:500])
+    )
