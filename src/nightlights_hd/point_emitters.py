@@ -51,21 +51,27 @@ ROAD_LAMP_SPEC: dict[str, tuple[float, float]] = {
 # Explicit Overture basic_category night-lighting weights (no accidental substring matches!)
 POI_EXACT_WEIGHTS: dict[str, tuple[float, float]] = {
     # category: (flux_weight, cool_probability)
-    "airport": (1.60, 0.85),
-    "international_airport": (1.80, 0.85),
-    "airport_terminal": (1.65, 0.88),
-    "stadium": (1.50, 0.82),
-    "arena": (1.40, 0.82),
-    "casino": (1.65, 0.72),
-    "shopping_mall": (1.30, 0.78),
-    "shopping_center": (1.20, 0.75),
-    "department_store": (1.05, 0.75),
-    "hospital": (1.15, 0.82),
+    "airport": (2.20, 0.88),
+    "international_airport": (2.40, 0.88),
+    "airport_terminal": (2.10, 0.88),
+    "air_transport_facility_or_service": (1.85, 0.88),
+    "stadium": (1.85, 0.85),
+    "arena": (1.75, 0.85),
+    "stadium_arena": (1.85, 0.85),
+    "sports_complex": (1.45, 0.82),
+    "sport_field": (1.05, 0.80),
+    "sport_court": (0.85, 0.78),
+    "bridge": (0.95, 0.55),
+    "casino": (1.35, 0.72),
+    "shopping_mall": (1.15, 0.78),
+    "shopping_center": (1.05, 0.75),
+    "department_store": (0.95, 0.75),
+    "hospital": (1.45, 0.85),
     "gas_station": (1.10, 0.85),
     "fuel": (1.05, 0.85),
     "ev_charging_station": (0.65, 0.80),
-    "hotel": (0.95, 0.55),
-    "resort": (1.10, 0.55),
+    "hotel": (0.90, 0.55),
+    "resort": (0.90, 0.55),
     "motel": (0.75, 0.50),
     "train_station": (0.95, 0.80),
     "railway_station": (0.95, 0.80),
@@ -97,7 +103,7 @@ POI_EXACT_WEIGHTS: dict[str, tuple[float, float]] = {
 }
 
 PORT_YARD_CLASSES = ("port", "harbour", "terminal")
-INDUSTRIAL_YARD_CLASSES = ("port", "harbour", "terminal", "industrial", "works")
+INDUSTRIAL_YARD_CLASSES = ("port", "harbour", "terminal", "industrial", "works", "railway")
 
 
 def _lonlat_to_mercator_vec(lon: np.ndarray, lat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -388,7 +394,9 @@ def render_point_emitters(
             # don't dominate over dense urban neighborhoods.
             loc_v_k = loc_v[keep]
             if rcls in ("motorway", "trunk"):
-                rural_damp = np.clip((loc_v_k - 3.0) / 22.0, 0.12, 1.0)
+                rural_damp = np.clip((loc_v_k - 3.0) / 22.0, 0.12, 1.0) * (
+                    1.0 + 0.35 * np.clip((loc_v_k - 24.0) / 30.0, 0.0, 1.0)
+                )
             elif rcls == "primary":
                 rural_damp = np.clip(loc_v_k / 14.0, 0.22, 1.0)
             else:
@@ -529,38 +537,60 @@ def render_point_emitters(
 
         is_trans = np.array(
             [
-                s == "transportation" or "terminal" in str(c) or "hangar" in str(c)
+                (s == "transportation" or "terminal" in str(c)) and str(c) != "hangar"
                 for s, c in zip(subtypes, bclasses)
             ],
             dtype=np.float32,
         )
-        is_comm = np.array(
-            [s in ("commercial", "civic", "entertainment", "service") for s in subtypes],
+        is_campus = np.array(
+            [
+                s in ("medical", "education", "entertainment")
+                or str(c) in ("hospital", "university", "college", "dormitory", "grandstand", "stadium")
+                for s, c in zip(subtypes, bclasses)
+            ],
             dtype=np.float32,
         )
-        is_ind = np.array([s == "industrial" for s in subtypes], dtype=np.float32)
-        is_res = np.array([s == "residential" for s in subtypes], dtype=np.float32)
-        # Strictly unknown/untagged footprints (fixes accidental double-counting of comm/ind/trans!)
-        is_unk = ((is_res == 0) & (is_comm == 0) & (is_ind == 0) & (is_trans == 0)).astype(
-            np.float32
+        is_retail = np.array([str(c) == "retail" for c in bclasses], dtype=np.float32)
+        is_garage = np.array([str(c) == "garage" for c in bclasses], dtype=np.float32)
+        is_comm = np.array(
+            [s in ("commercial", "civic", "service") for s in subtypes],
+            dtype=np.float32,
         )
+        is_ind = np.array(
+            [s == "industrial" or str(c) == "storage_tank" for s, c in zip(subtypes, bclasses)],
+            dtype=np.float32,
+        )
+        is_res = np.array([s == "residential" for s in subtypes], dtype=np.float32)
+        # Strictly unknown/untagged footprints (fixes accidental double-counting!)
+        is_unk = (
+            (is_res == 0) & (is_comm == 0) & (is_campus == 0) & (is_ind == 0) & (is_trans == 0)
+        ).astype(np.float32)
 
-        # Saturating facade height response: commercial/transit towers (>18m) and true
+        # Saturating facade height response: commercial/campus/transit towers (>18m) and true
         # residential high-rises (>32m) emit upward facade glow; 5-6 story mid-rise
         # apartment roofs (e.g. Haussmann Paris) stay dark from nadir.
-        h_thresh = np.where((is_comm > 0.5) | (is_trans > 0.5), 18.0, 32.0)
+        h_thresh = np.where((is_comm > 0.5) | (is_campus > 0.5) | (is_trans > 0.5), 18.0, 32.0)
         facade_boost = (
             np.sqrt(area / 400.0) * np.log1p(np.maximum(height_m - h_thresh, 0.0) / 25.0) * 1.15
         )
-        # Commercial / industrial / transit ground & roof illumination
-        large_comm = (is_comm * 0.95 + is_ind * 0.65 + is_trans * 2.8) * np.sqrt(area / 600.0)
+        # Ground & roof illumination: 24/7 transit/hospitals/universities/industrial plants
+        # shine brighter late at night than shuttered retail storefronts or garages.
+        comm_wt = np.where(is_retail > 0.5, 0.55, 0.80)
+        large_comm = (
+            is_comm * comm_wt + is_campus * 1.25 + is_ind * 1.05 + is_trans * 2.8
+        ) * np.sqrt(area / 600.0)
         # Smooth area ramp strictly for untagged footprints (no hard 1200 m^2 cliff!)
         unk_large_ramp = np.clip((area - 500.0) / 1500.0, 0.0, 1.0)
         unclass_large = is_unk * unk_large_ramp * np.sqrt(area / 900.0) * 0.65
 
-        # Residential / small untagged fabric: keep modest ground-level neighborhood texture
-        # (radiance conservation then scales neighborhood energy to match real VIIRS!)
-        is_small = (facade_boost < 0.08) & (large_comm < 0.08) & (unclass_large < 0.08)
+        # Residential / small untagged fabric (excluding backyard garages): keep modest
+        # ground-level neighborhood texture for VIIRS radiance conservation.
+        is_small = (
+            (facade_boost < 0.08)
+            & (large_comm < 0.08)
+            & (unclass_large < 0.08)
+            & (is_garage < 0.5)
+        )
         is_unk_node = is_small & (is_unk > 0.5) & (hb > 0.985)
         small_glow = np.where(
             is_unk_node,
@@ -575,6 +605,7 @@ def render_point_emitters(
         bzone = _neighborhood_field(bmx, bmy, scale_m=4600.0)
         is_cool_b = (
             (is_trans > 0.5)
+            | (is_campus > 0.5)
             | ((is_comm > 0.5) & (hb > 0.35))
             | ((facade_boost > 0.8) & (hb > 0.45))
             | is_unk_node
@@ -655,11 +686,18 @@ def render_point_emitters(
             continue
         mmx, mmy = px_m[inside], py_m[inside]
         hm = _hash01(mmx, mmy, 9.0)
-        keep = hm > (0.25 if is_port else 0.72)
+        is_rail = lcls == "railway"
+        if is_rail:
+            # Only light genuinely bright urban rail freight/classification yards, never dark tracks
+            loc_mv = _sample_grid_at_mercator(v_obs, mmx, mmy, bounds_3857)
+            keep = (hm > 0.58) & (loc_mv > 12.0)
+        else:
+            keep = hm > (0.25 if is_port else 0.52)
         if not np.any(keep):
             continue
         mmx, mmy, hm = mmx[keep], mmy[keep], hm[keep]
-        mfl = ((1.95 if is_port else 0.90) * (0.55 + 0.90 * hm) * area_scale).astype(np.float32)
+        base_m = 2.05 if is_port else (1.05 if is_rail else 1.15)
+        mfl = (base_m * (0.55 + 0.90 * hm) * area_scale).astype(np.float32)
         mc = np.where((_hash01(mmx, mmy, 10.0) > 0.52)[:, None], COLOR_COOL_LED, COLOR_HPS_DEEP)
         mast_mx.append(mmx)
         mast_my.append(mmy)
