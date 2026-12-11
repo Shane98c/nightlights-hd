@@ -695,7 +695,7 @@ def render_point_emitters(
     hdr *= dark_gate[..., None]
 
     # Two damped, bounded Richardson-Lucy-style radiance conservation steps
-    gain_limit = 4.5 - 1.3 * urban
+    gain_limit = 3.4 - 0.4 * urban
     for _ in range(2):
         e_luma = 0.2126 * hdr[..., 0] + 0.7152 * hdr[..., 1] + 0.0722 * hdr[..., 2]
         e_hat = gaussian_filter(e_luma, sigma=sig_viirs)
@@ -801,17 +801,17 @@ def render_point_emitters(
     #    Maps physical nW/cm^2/sr directly to display sRGB without double compression
     #    or faint-light alpha attenuation!
     # ------------------------------------------------------------------
-    # Allow modest dark adaptation around isolated bright settlements.
-    # Taper it off both in continuous cities and along dim rural roads.
-    isolation = np.clip((0.80 - urban) / 0.45, 0.0, 1.0)
-    adaptation = 1.0 + isolation * np.clip((v_obs - 5.0) / 20.0, 0.0, 1.0)
+    # Gentle dark adaptation strictly for truly isolated towns (e.g. Evanston WY),
+    # without artificially brightening dense rural village belts like the Nile Delta.
+    isolation = np.clip((0.36 - urban) / 0.25, 0.0, 1.0)
+    adaptation = 1.0 + 0.35 * isolation * np.clip((v_obs - 5.0) / 20.0, 0.0, 1.0)
     scaled = out_hdr * (exposure / 1.85) * adaptation[..., None]
     lum = 0.2126 * scaled[..., 0] + 0.7152 * scaled[..., 1] + 0.0722 * scaled[..., 2]
 
-    # A steeper toe separates individual lamps from diffuse suburban fill.
-    # Retain sensitivity around isolated towns, with less gain for broad cities.
-    knee = 6.0 + 20.0 * urban
-    mapped_lum = np.log1p(lum / knee) / np.log1p(340.0 / knee)
+    # Consistent photographic logarithmic response across rural villages, moderate
+    # cities (e.g. Rome), and bright megacities so true VIIRS brightness ratios hold.
+    knee = 12.5 + 3.5 * urban
+    mapped_lum = np.log1p(lum / knee) / np.log1p(300.0 / knee)
     mapped_lum = np.minimum(mapped_lum, 1.25)
 
     # Scale RGB proportionally to preserve rich lamp chromaticity across all midtones,
@@ -822,8 +822,8 @@ def render_point_emitters(
     disp = disp * (1.0 - desat) + mapped_lum[..., None] * desat
     # Soft highlight shoulder (keeps peak <= 1.0 cleanly without hard channel clipping)
     disp = np.clip(disp / (1.0 + 0.25 * np.maximum(disp - 0.75, 0.0)), 0.0, 1.0)
-    # Gentle contrast curve for crisp jet-black voids between lights
-    display_rgb = np.clip(disp, 0.0, 1.0) ** 1.13
+    # Crisp contrast curve for jet-black voids between lights
+    display_rgb = np.clip(disp, 0.0, 1.0) ** 1.15
 
     # Exact straight-alpha contract: apply a gentle black-floor toe directly to displayed
     # brightness, then set alpha = max(display_rgb) and rgb = display_rgb / alpha so
