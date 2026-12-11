@@ -1,0 +1,157 @@
+"""Unit tests for tiling, point-emitter physics, dasymetric fusion, and PMTiles round-trip."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import duckdb
+import numpy as np
+import shapely
+
+from nightlights_hd.archive import (
+    TileStageDB,
+    decode_tile_rgba,
+    downsample_quad,
+    encode_tile_webp,
+    inspect_pmtiles,
+    read_pmtiles_tile,
+)
+from nightlights_hd.fusion import encode_rgba, fuse_nightlights
+from nightlights_hd.point_emitters import render_point_emitters
+from nightlights_hd.tiling import (
+    ground_resolution_m,
+    lonlat_to_mercator,
+    tile_bounds_wgs84,
+    tile_range_for_bbox,
+    worldcover_tile_ids_for_bbox,
+)
+from nightlights_hd.viirs import tonemap_radiance
+
+
+def test_tiling_math_san_francisco() -> None:
+    bbox = (-122.54, 37.50, -122.06, 37.90)
+    xmin, xmax, ymin, ymax = tile_range_for_bbox(bbox, 11)
+    assert xmin <= xmax and ymin <= ymax
+    w, s, e, n = tile_bounds_wgs84(11, xmin, ymin)
+    assert w <= bbox[0] <= e
+    assert s <= bbox[3] <= n
+    assert 50.0 < ground_resolution_m(37.7, 11) < 70.0
+    assert worldcover_tile_ids_for_bbox(bbox) == ["N36W123"]
+
+
+def test_tonemap_radiance_monotonic_and_bounded() -> None:
+    vals = np.array([0.0, 0.4, 2.0, 20.0, 100.0, 500.0], dtype=np.float32)
+    mapped = tonemap_radiance(vals)
+    assert mapped[0] == 0.0
+    assert mapped[1] == 0.0
+    assert 0.0 < mapped[2] < mapped[3] < mapped[4] < mapped[5] <= 1.0
+
+
+def test_fusion_concentrates_light_on_urban_and_clears_water() -> None:
+    h, w = 128, 128
+    viirs = np.full((h, w), 0.7, dtype=np.float32)
+    prior = np.zeros((h, w), dtype=np.float32)
+    water = np.ones((h, w), dtype=np.float32)
+    prior[:, 64:] = 1.0
+    water[:, 64:] = 0.0
+    roads = np.zeros((h, w), dtype=np.float32)
+    roads[62:66, :] = 1.0
+
+    fused = fuse_nightlights(viirs, prior, water, pixel_size_m=60.0, road_prior=roads)
+    assert float(fused[10:40, 10:40].mean()) < 0.01
+    assert float(fused[10:40, 80:115].mean()) > 0.45
+    assert float(fused[63:65, 10:50].mean()) > 0.20
+
+
+def test_point_emitters_lights_terminal_and_keeps_runway_and_dark_viirs_clear(
+    tmp_path: Path,
+) -> None:
+    b_path = tmp_path / "b.parquet"
+    p_path = tmp_path / "p.parquet"
+    r_path = tmp_path / "r.parquet"
+    l_path = tmp_path / "l.parquet"
+
+    con = duckdb.connect()
+    # One bright airport terminal at (-122.39, 37.62) and one quiet rural building at (-122.45, 37.62)
+    con.execute(
+        f"""
+        COPY (
+          SELECT * FROM (VALUES
+            (-122.39, 37.62, 18000.0, 22.0, 'transportation', 'terminal'),
+            (-122.45, 37.62, 180.0, 6.0, 'residential', 'house')
+          ) AS t(lon, lat, area_m2, height_m, subtype, bclass)
+        ) TO '{b_path}' (FORMAT PARQUET);
+        COPY (
+          SELECT * FROM (VALUES
+            (-122.39, 37.62, 'airport_terminal', 0.95)
+          ) AS t(lon, lat, category, confidence)
+        ) TO '{p_path}' (FORMAT PARQUET);
+        """
+    )
+    road_wkb = shapely.to_wkb(shapely.LineString([(-122.41, 37.60), (-122.41, 37.64)]))
+    con.execute(
+        f"COPY (SELECT ?::BLOB AS wkb, 'motorway' AS class) TO '{r_path}' (FORMAT PARQUET)",
+        [road_wkb],
+    )
+    port_wkb = shapely.to_wkb(
+        shapely.box(-122.38, 37.63, -122.37, 37.64)
+    )
+    con.execute(
+        f"COPY (SELECT ?::BLOB AS wkb, 'developed' AS subtype, 'port' AS lclass) TO '{l_path}' (FORMAT PARQUET)",
+        [port_wkb],
+    )
+
+    minx, miny = lonlat_to_mercator(-122.46, 37.59)
+    maxx, maxy = lonlat_to_mercator(-122.36, 37.65)
+    # Left 30% has VIIRS = 0 (unlit hills); right 70% has VIIRS = 0.9
+    viirs = np.zeros((160, 200), dtype=np.float32)
+    viirs[:, 60:] = 0.9
+
+    rgba = render_point_emitters((minx, miny, maxx, maxy), 200, 160, viirs, b_path, p_path, r_path, l_path)
+    assert rgba.shape == (160, 200, 4)
+    # Unlit VIIRS=0 zone stays 100% transparent even with a building inside it
+    assert int(rgba[:, :50, 3].max()) == 0
+    # Lit terminal / port / motorway zone shines brightly
+    assert int(rgba[:, 80:, 3].max()) > 200
+
+
+def test_pmtiles_roundtrip_and_overviews(tmp_path: Path) -> None:
+    stage = tmp_path / "stage.sqlite"
+    out_pm = tmp_path / "out.pmtiles"
+    db = TileStageDB(stage)
+    try:
+        intensity = np.zeros((256, 256), dtype=np.float32)
+        intensity[64:192, 64:192] = 0.85
+        rgba = encode_rgba(intensity, palette="warm")
+        webp = encode_tile_webp(rgba)
+        db.put_tiles([(11, 328, 791, webp), (11, 329, 791, webp)])
+        counts = db.build_overviews(max_zoom=11, min_zoom=8)
+        assert counts[11] == 2
+        assert counts[10] == 1
+        assert counts[8] == 1
+
+        summary = db.export_pmtiles(
+            out_pm,
+            bounds=(-122.6, 37.4, -122.0, 38.0),
+            min_zoom=8,
+            max_zoom=11,
+            metadata={"name": "test"},
+        )
+        assert summary["addressed_tiles"] >= 4
+        assert summary["min_zoom"] == 8
+        assert summary["max_zoom"] == 11
+    finally:
+        db.close()
+
+    tile_bytes = read_pmtiles_tile(out_pm, 11, 328, 791)
+    assert tile_bytes is not None
+    decoded = decode_tile_rgba(tile_bytes)
+    assert decoded.shape == (256, 256, 4)
+    assert int(decoded[128, 128, 3]) > 180
+    assert int(decoded[4, 4, 3]) == 0
+    assert inspect_pmtiles(out_pm)["bytes"] > 100
+
+    parent = downsample_quad(decoded, None, None, None)
+    assert parent.shape == (256, 256, 4)
+    assert int(parent[64, 64, 3]) > 100
+    assert int(parent[200, 200, 3]) == 0

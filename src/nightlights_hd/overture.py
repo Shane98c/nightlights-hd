@@ -1,0 +1,175 @@
+"""Overture Maps public S3 fetcher & per-block parquet cache (DuckDB spatial)."""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from pathlib import Path
+
+import duckdb
+
+DEFAULT_OVERTURE_RELEASE = "2026-11-18.0"
+
+ROAD_CLASSES = (
+    "motorway",
+    "trunk",
+    "primary",
+    "secondary",
+    "tertiary",
+    "residential",
+    "unclassified",
+)
+
+
+@dataclass(frozen=True)
+class OvertureBlockCache:
+    buildings: Path
+    places: Path
+    roads: Path
+    landuse: Path
+
+
+class OvertureFetcher:
+    """Queries and caches Overture Maps themes for any WGS84 bounding box.
+
+    Streams directly from public AWS S3 (`s3://overturemaps-us-west-2`, no auth)
+    using DuckDB bbox predicate pushdown and stores compact local Parquet files
+    keyed by bbox so retries and zoom/tuning iterations are instantaneous.
+    """
+
+    def __init__(
+        self,
+        release: str = DEFAULT_OVERTURE_RELEASE,
+        cache_dir: Path | None = None,
+        prebuilt_prefix: Path | None = None,
+    ) -> None:
+        self.release = release
+        self.cache_dir = (cache_dir or Path("cache")) / "overture" / release
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.prebuilt_prefix = prebuilt_prefix
+        self._con: duckdb.DuckDBPyConnection | None = None
+
+    def attribution(self) -> str:
+        return f"Overture Maps ({self.release}, ODbL / OSM contributors)"
+
+    def _connect(self) -> duckdb.DuckDBPyConnection:
+        if self._con is None:
+            con = duckdb.connect()
+            con.execute("INSTALL spatial; LOAD spatial;")
+            con.execute("INSTALL httpfs; LOAD httpfs;")
+            con.execute("SET s3_region='us-west-2';")
+            con.execute("SET geometry_always_xy = true;")
+            self._con = con
+        return self._con
+
+    def fetch_bbox(self, bbox: tuple[float, float, float, float]) -> OvertureBlockCache:
+        """Ensure buildings, places, roads, and landuse parquets exist for bbox=(W,S,E,N)."""
+        if self.prebuilt_prefix is not None:
+            p = self.prebuilt_prefix
+            return OvertureBlockCache(
+                buildings=Path(f"{p}_buildings.parquet"),
+                places=Path(f"{p}_places.parquet"),
+                roads=Path(f"{p}_roads.parquet"),
+                landuse=Path(f"{p}_landuse.parquet"),
+            )
+
+        west, south, east, north = bbox
+        key = hashlib.sha1(
+            f"{west:.4f},{south:.4f},{east:.4f},{north:.4f}".encode()
+        ).hexdigest()[:16]
+        b_path = self.cache_dir / f"{key}_buildings.parquet"
+        p_path = self.cache_dir / f"{key}_places.parquet"
+        r_path = self.cache_dir / f"{key}_roads.parquet"
+        l_path = self.cache_dir / f"{key}_landuse.parquet"
+
+        if b_path.exists() and p_path.exists() and r_path.exists() and l_path.exists():
+            return OvertureBlockCache(b_path, p_path, r_path, l_path)
+
+        con = self._connect()
+        s3 = f"s3://overturemaps-us-west-2/release/{self.release}"
+
+        if not b_path.exists():
+            tmp = b_path.with_suffix(".parquet.part")
+            con.execute(
+                f"""
+                COPY (
+                  SELECT
+                    ST_X(ST_Centroid(geometry)) AS lon,
+                    ST_Y(ST_Centroid(geometry)) AS lat,
+                    ST_Area_Spheroid(geometry) AS area_m2,
+                    COALESCE(height, num_floors * 3.5, 6.0) AS height_m,
+                    COALESCE(subtype, 'unknown') AS subtype,
+                    COALESCE(class, 'unknown') AS bclass
+                  FROM read_parquet('{s3}/theme=buildings/type=building/*', hive_partitioning=1)
+                  WHERE bbox.xmin <= {east} AND bbox.xmax >= {west}
+                    AND bbox.ymin <= {north} AND bbox.ymax >= {south}
+                ) TO '{tmp}' (FORMAT PARQUET)
+                """
+            )
+            tmp.replace(b_path)
+
+        if not p_path.exists():
+            tmp = p_path.with_suffix(".parquet.part")
+            con.execute(
+                f"""
+                COPY (
+                  SELECT
+                    ST_X(geometry) AS lon,
+                    ST_Y(geometry) AS lat,
+                    COALESCE(basic_category, 'unknown') AS category,
+                    COALESCE(confidence, 0.5) AS confidence
+                  FROM read_parquet('{s3}/theme=places/type=place/*', hive_partitioning=1)
+                  WHERE bbox.xmin <= {east} AND bbox.xmax >= {west}
+                    AND bbox.ymin <= {north} AND bbox.ymax >= {south}
+                    AND COALESCE(confidence, 0.5) >= 0.45
+                ) TO '{tmp}' (FORMAT PARQUET)
+                """
+            )
+            tmp.replace(p_path)
+
+        if not r_path.exists():
+            tmp = r_path.with_suffix(".parquet.part")
+            cls_sql = ", ".join(f"'{c}'" for c in ROAD_CLASSES)
+            con.execute(
+                f"""
+                COPY (
+                  SELECT
+                    ST_AsWKB(geometry) AS wkb,
+                    class,
+                    bbox.xmin AS xmin,
+                    bbox.ymin AS ymin,
+                    bbox.xmax AS xmax,
+                    bbox.ymax AS ymax
+                  FROM read_parquet('{s3}/theme=transportation/type=segment/*', hive_partitioning=1)
+                  WHERE bbox.xmin <= {east} AND bbox.xmax >= {west}
+                    AND bbox.ymin <= {north} AND bbox.ymax >= {south}
+                    AND subtype = 'road'
+                    AND class IN ({cls_sql})
+                ) TO '{tmp}' (FORMAT PARQUET)
+                """
+            )
+            tmp.replace(r_path)
+
+        if not l_path.exists():
+            tmp = l_path.with_suffix(".parquet.part")
+            con.execute(
+                f"""
+                COPY (
+                  SELECT
+                    ST_AsWKB(geometry) AS wkb,
+                    COALESCE(subtype, 'unknown') AS subtype,
+                    COALESCE(class, 'unknown') AS lclass,
+                    bbox.xmin AS xmin,
+                    bbox.ymin AS ymin,
+                    bbox.xmax AS xmax,
+                    bbox.ymax AS ymax
+                  FROM read_parquet('{s3}/theme=base/type=land_use/*', hive_partitioning=1)
+                  WHERE bbox.xmin <= {east} AND bbox.xmax >= {west}
+                    AND bbox.ymin <= {north} AND bbox.ymax >= {south}
+                    AND subtype IN ('commercial', 'industrial', 'transportation', 'developed')
+                ) TO '{tmp}' (FORMAT PARQUET)
+                """
+            )
+            tmp.replace(l_path)
+
+        return OvertureBlockCache(b_path, p_path, r_path, l_path)
