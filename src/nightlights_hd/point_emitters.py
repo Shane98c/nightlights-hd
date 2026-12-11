@@ -35,16 +35,17 @@ COLOR_NEUTRAL_LED = _norm_luma((1.00, 0.97, 0.90))
 COLOR_COOL_LED = _norm_luma((0.78, 0.92, 1.00))
 COLOR_FLARE = _norm_luma((1.00, 0.38, 0.05))  # 1900K gas flare
 
-# Rebalanced road emitter priors: ~5.5:1 primary-to-residential flux/km instead of 19:1
+# Rebalanced road emitter priors: ~2:1 arterial-to-residential flux/km so urban
+# neighborhoods read as rich luminous fabric rather than dim fill between neon highways.
 ROAD_LAMP_SPEC: dict[str, tuple[float, float]] = {
     # class: (spacing_m, flux_per_lamp)
-    "motorway": (40.0, 0.62),
-    "trunk": (38.0, 0.58),
-    "primary": (34.0, 0.54),
+    "motorway": (48.0, 0.34),
+    "trunk": (44.0, 0.34),
+    "primary": (36.0, 0.42),
     "secondary": (42.0, 0.34),
-    "tertiary": (52.0, 0.21),
-    "residential": (58.0, 0.16),
-    "unclassified": (74.0, 0.09),
+    "tertiary": (48.0, 0.27),
+    "residential": (50.0, 0.24),
+    "unclassified": (66.0, 0.14),
 }
 
 # Explicit Overture basic_category night-lighting weights (no accidental substring matches!)
@@ -370,27 +371,24 @@ def render_point_emitters(
 
             h1 = _hash01(mx, my, 1.0)
             h2 = _hash01(mx, my, 2.0)
-            # Leave gaps between runs of lamps, especially on local streets.
-            # Bright urban expressways (loc_v >= 20 nW) stay more continuous like real
-            # multi-lane ring roads (Paris Périphérique, Dubai Sheikh Zayed), while dim
-            # rural highways retain realistic dark stretches.
+            # Keep residential streets densely textured while letting outer ring
+            # motorways/trunks (e.g. Rome GRA, rural freeways) stay subtle unless
+            # backed by genuinely bright urban corridor radiance.
             if rcls in ("residential", "unclassified", "tertiary"):
-                duty = 0.62
+                duty = 0.78
             elif rcls in ("motorway", "trunk"):
-                duty = 0.82 + 0.14 * np.clip((loc_v - 14.0) / 16.0, 0.0, 1.0)
+                duty = 0.66 + 0.18 * np.clip((loc_v - 18.0) / 28.0, 0.0, 1.0)
             else:
-                duty = 0.82
+                duty = 0.80
             keep = corridor_on & (h1 < lit_prob * duty)
             if not np.any(keep):
                 continue
             mx, my, h2 = mx[keep], my[keep], h2[keep]
-            # Smoothly taper dim rural road flux so highways don't overpower small villages,
-            # while letting genuinely bright urban multi-lane expressways shine cleanly.
+            # Smoothly taper dim rural/outer-ring highway flux so lone expressways
+            # don't dominate over dense urban neighborhoods.
             loc_v_k = loc_v[keep]
             if rcls in ("motorway", "trunk"):
-                rural_damp = np.clip(loc_v_k / 14.0, 0.22, 1.0) * (
-                    1.0 + 0.30 * np.clip((loc_v_k - 18.0) / 28.0, 0.0, 1.0)
-                )
+                rural_damp = np.clip((loc_v_k - 3.0) / 22.0, 0.12, 1.0)
             elif rcls == "primary":
                 rural_damp = np.clip(loc_v_k / 14.0, 0.22, 1.0)
             else:
@@ -567,7 +565,7 @@ def render_point_emitters(
         small_glow = np.where(
             is_unk_node,
             0.55 + 0.65 * _hash01(bmx, bmy, 8.0),
-            np.where(is_small & (hb > 0.82), 0.065 * (0.4 + hb), 0.0),
+            np.where(is_small & (hb > 0.70), 0.11 * (0.45 + hb), 0.0),
         )
 
         bflux = ((facade_boost + large_comm + unclass_large + small_glow) * area_scale).astype(
@@ -701,8 +699,9 @@ def render_point_emitters(
     for _ in range(2):
         e_luma = 0.2126 * hdr[..., 0] + 0.7152 * hdr[..., 1] + 0.0722 * hdr[..., 2]
         e_hat = gaussian_filter(e_luma, sigma=sig_viirs)
-        # Local support confidence: only amplify where real mapped emitters exist
-        support = e_hat / (e_hat + 1.8)
+        # Local support confidence: dense neighborhoods conserve full VIIRS energy,
+        # while a lone outer-ring highway crossing dark fields cannot soak up nearby skyglow.
+        support = e_hat / (e_hat + 4.0)
         ratio = np.clip((v_obs + 0.35) / (e_hat + 0.35), 0.14, gain_limit)
         # Smooth the gain field at VIIRS scale so fine sub-pixel point contrast is 100% preserved!
         gain_raw = 1.0 + support * (ratio - 1.0)
