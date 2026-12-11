@@ -12,12 +12,13 @@ from nightlights_hd.archive import (
     TileStageDB,
     decode_tile_rgba,
     downsample_quad,
+    encode_tile_png,
     encode_tile_webp,
     inspect_pmtiles,
     read_pmtiles_tile,
 )
 from nightlights_hd.fusion import encode_rgba, fuse_nightlights
-from nightlights_hd.point_emitters import render_point_emitters
+from nightlights_hd.point_emitters import POI_EXACT_WEIGHTS, render_point_emitters
 from nightlights_hd.tiling import (
     ground_resolution_m,
     lonlat_to_mercator,
@@ -155,3 +156,41 @@ def test_pmtiles_roundtrip_and_overviews(tmp_path: Path) -> None:
     assert parent.shape == (256, 256, 4)
     assert int(parent[64, 64, 3]) > 100
     assert int(parent[200, 200, 3]) == 0
+
+
+def test_lossless_overview_preserves_orange_chroma(tmp_path: Path) -> None:
+    """Verify isolated saturated orange lights stay orange (not gray) across 3 overview zooms."""
+    stage = tmp_path / "chroma.sqlite"
+    out_pm = tmp_path / "chroma.pmtiles"
+    db = TileStageDB(stage)
+    try:
+        rgba = np.zeros((256, 256, 4), dtype=np.uint8)
+        # 2x2 saturated orange lamp block at z12
+        rgba[128:130, 128:130] = (255, 115, 16, 255)
+        db.put_tiles([(12, 656, 1582, encode_tile_png(rgba))])
+        db.build_overviews(max_zoom=12, min_zoom=9)
+        db.export_pmtiles(
+            out_pm,
+            bounds=(-122.6, 37.4, -122.0, 38.0),
+            min_zoom=9,
+            max_zoom=12,
+            metadata={"name": "chroma-test"},
+        )
+    finally:
+        db.close()
+
+    z9_bytes = read_pmtiles_tile(out_pm, 9, 656 >> 3, 1582 >> 3)
+    assert z9_bytes is not None
+    z9 = decode_tile_rgba(z9_bytes)
+    lit = z9[z9[..., 3] > 0]
+    assert len(lit) > 0
+    # Must remain strongly warm orange (R - B > 110), never washed to flat gray!
+    max_warmth = int((lit[:, 0].astype(int) - lit[:, 2].astype(int)).max())
+    assert max_warmth > 110
+
+
+def test_exact_poi_categories_avoid_substring_collisions() -> None:
+    assert "sporting_goods_store" not in POI_EXACT_WEIGHTS
+    assert "sport_or_fitness_facility" not in POI_EXACT_WEIGHTS
+    assert "train_station" in POI_EXACT_WEIGHTS
+    assert "port" in POI_EXACT_WEIGHTS

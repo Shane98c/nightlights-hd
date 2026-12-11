@@ -25,6 +25,14 @@ def encode_tile_webp(rgba: np.ndarray, quality: int = 86) -> bytes:
     return buf.getvalue()
 
 
+def encode_tile_png(rgba: np.ndarray) -> bytes:
+    """Encode an RGBA uint8 (256, 256, 4) array to fast lossless PNG for staging/overviews."""
+    im = Image.fromarray(rgba, mode="RGBA")
+    buf = io.BytesIO()
+    im.save(buf, format="PNG", compress_level=1)
+    return buf.getvalue()
+
+
 def decode_tile_rgba(data: bytes) -> np.ndarray:
     im = Image.open(io.BytesIO(data)).convert("RGBA")
     return np.asarray(im, dtype=np.uint8)
@@ -62,8 +70,9 @@ def downsample_quad(
     a_avg = a_blocks.mean(axis=(1, 3))
     a_max = a_blocks.max(axis=(1, 3))
 
-    # Preserve bright narrow structures (bridges/freeways) softly during overviews
-    a_out = np.clip(0.76 * a_avg + 0.24 * a_max, 0.0, 1.0)
+    # Energy-conserving premultiplied downsampling with a gentle bounded visibility lift
+    # (avoids the ~8.75x 4-level opacity compounding of heavier max-blending)
+    a_out = np.clip(0.92 * a_avg + 0.08 * a_max, 0.0, 1.0)
     rgb_out = np.where(a_avg > 1e-4, premul_avg / np.maximum(a_avg, 1e-4), 0.0)
     rgb_out = np.clip(rgb_out, 0.0, 1.0)
 
@@ -159,9 +168,11 @@ class TileStageDB:
                     kids.get((0, 1)),
                     kids.get((1, 1)),
                 )
-                if parent_rgba[..., 3].max() < 3:
+                if parent_rgba[..., 3].max() < 2:
                     continue
-                batch.append((z, px, py, encode_tile_webp(parent_rgba, quality=webp_quality)))
+                # Stage overviews as lossless PNG so repeated downsampling never desaturates
+                # isolated warm/amber lights; WebP encoding happens once in export_pmtiles().
+                batch.append((z, px, py, encode_tile_png(parent_rgba)))
                 if len(batch) >= 500:
                     self.put_tiles(batch)
                     batch.clear()
@@ -177,8 +188,12 @@ class TileStageDB:
         min_zoom: int,
         max_zoom: int,
         metadata: dict[str, Any],
+        webp_quality: int = 86,
     ) -> dict[str, Any]:
-        """Pack staged tiles in Hilbert order into a PMTiles v3 WebP archive."""
+        """Pack staged tiles in Hilbert order into a PMTiles v3 WebP archive.
+
+        Any lossless PNG tiles staged during build/overviews are encoded to WebP once here.
+        """
         output_path.parent.mkdir(parents=True, exist_ok=True)
         # Collect (tile_id, z, x, y) sorted by Hilbert tile_id as required by PMTiles v3
         rows = self.con.execute("SELECT z, x, y FROM tiles").fetchall()
@@ -210,6 +225,8 @@ class TileStageDB:
                 data = self.con.execute(
                     "SELECT data FROM tiles WHERE z = ? AND x = ? AND y = ?", (z, x, y)
                 ).fetchone()[0]
+                if data[:4] != b"RIFF":
+                    data = encode_tile_webp(decode_tile_rgba(data), quality=webp_quality)
                 writer.write_tile(tile_id, data)
             writer.finalize(header, metadata)
         tmp.replace(output_path)

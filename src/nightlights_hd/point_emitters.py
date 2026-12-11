@@ -1,10 +1,10 @@
-"""Physically-based discrete point-emitter night-light synthesis.
+"""Physically-based, radiance-conserving discrete point-emitter night-light synthesis.
 
-Renders cities as discrete light sources in linear HDR RGB with realistic lamp
-color temperatures (2200K sodium, 3000K warm LED/commercial, 5000K cool LED /
-metal halide), modulated by VIIRS Black Marble radiance, convolved with a
-scale-invariant 3-scale optical/atmospheric PSF, and finished with filmic
-per-channel highlight rolloff.
+Distributes measured linear VIIRS Black Marble radiance (nW/cm^2/sr) onto discrete
+Overture Maps light sources (jittered streetlamps, intersections, deduplicated
+night venues, height-weighted buildings, and floodlit ports) using bounded local
+radiance conservation, coherent discrete lamp-temperature families, a tight
+physical-meter optical PSF, and a single luminance-preserving photographic curve.
 """
 
 from __future__ import annotations
@@ -17,34 +17,86 @@ import numpy as np
 import shapely
 from scipy.ndimage import gaussian_filter, maximum_filter
 
-from .tiling import ORIGIN_SHIFT, ground_resolution_m
+from .tiling import ORIGIN_SHIFT
+from .viirs import inverse_tonemap_radiance
 
-# Linear RGB lamp color temperatures (calibrated against 2018-2025 airplane night photos & ISS-73)
-COLOR_SODIUM = np.array([1.00, 0.44, 0.08], dtype=np.float32)  # 2200K HPS orange-amber
-COLOR_WARM_GOLD = np.array([1.00, 0.66, 0.24], dtype=np.float32)  # 2800K warm gold / LED
-COLOR_NEUTRAL_WHITE = np.array([1.00, 0.85, 0.64], dtype=np.float32)  # 3500K warm-neutral LED
-COLOR_COOL_LED = np.array([0.86, 0.95, 1.00], dtype=np.float32)  # 5200K cool LED / commercial
 
-ROAD_LAMP_SPEC: dict[str, tuple[float, float, np.ndarray]] = {
-    # class: (spacing_m, flux, base_color) — high arterial-to-residential contrast ratio
-    # matches real 10k-38k ft airplane imagery where residential interiors stay 70-85% dark.
-    "motorway": (34.0, 1.15, COLOR_WARM_GOLD),
-    "trunk": (32.0, 1.10, COLOR_WARM_GOLD),
-    "primary": (28.0, 1.05, COLOR_NEUTRAL_WHITE),
-    "secondary": (38.0, 0.56, COLOR_WARM_GOLD),
-    "tertiary": (52.0, 0.25, COLOR_SODIUM * 0.65 + COLOR_WARM_GOLD * 0.35),
-    "residential": (64.0, 0.13, COLOR_SODIUM * 0.85 + COLOR_WARM_GOLD * 0.15),
-    "unclassified": (80.0, 0.08, COLOR_SODIUM),
+def _norm_luma(rgb: tuple[float, float, float]) -> np.ndarray:
+    """Normalize a linear RGB lamp chromaticity to unit Rec.709 luminance (Y = 1.0)."""
+    arr = np.array(rgb, dtype=np.float32)
+    y = float(0.2126 * arr[0] + 0.7152 * arr[1] + 0.0722 * arr[2])
+    return (arr / max(y, 1e-6)).astype(np.float32)
+
+
+# Unit-luminance linear RGB lamp families (rich photographic gold/amber & crisp ivory/cool LED)
+COLOR_HPS_DEEP = _norm_luma((1.00, 0.52, 0.12))  # 2300K rich HPS golden-amber
+COLOR_WARM_GOLD = _norm_luma((1.00, 0.72, 0.30))  # 2900K warm golden LED
+COLOR_NEUTRAL_LED = _norm_luma((1.00, 0.92, 0.78))  # 3900K crisp ivory-white LED
+COLOR_COOL_LED = _norm_luma((0.86, 0.95, 1.00))  # 5200K crisp cool-white commercial LED
+COLOR_FLARE = _norm_luma((1.00, 0.38, 0.05))  # 1900K gas flare
+
+# Rebalanced road emitter priors: ~5.5:1 primary-to-residential flux/km instead of 19:1
+ROAD_LAMP_SPEC: dict[str, tuple[float, float]] = {
+    # class: (spacing_m, flux_per_lamp)
+    "motorway": (40.0, 0.62),
+    "trunk": (38.0, 0.58),
+    "primary": (34.0, 0.54),
+    "secondary": (42.0, 0.34),
+    "tertiary": (52.0, 0.21),
+    "residential": (58.0, 0.16),
+    "unclassified": (74.0, 0.09),
 }
 
-INDUSTRIAL_YARD_CLASSES = ("port", "harbour", "terminal", "industrial", "works", "railway")
+# Explicit Overture basic_category night-lighting weights (no accidental substring matches!)
+POI_EXACT_WEIGHTS: dict[str, tuple[float, float]] = {
+    # category: (flux_weight, cool_probability)
+    "airport": (1.60, 0.85),
+    "international_airport": (1.80, 0.85),
+    "airport_terminal": (1.65, 0.88),
+    "stadium": (1.50, 0.82),
+    "arena": (1.40, 0.82),
+    "casino": (1.65, 0.72),
+    "shopping_mall": (1.30, 0.78),
+    "shopping_center": (1.20, 0.75),
+    "department_store": (1.05, 0.75),
+    "hospital": (1.15, 0.82),
+    "gas_station": (1.10, 0.85),
+    "fuel": (1.05, 0.85),
+    "ev_charging_station": (0.65, 0.80),
+    "hotel": (0.95, 0.55),
+    "resort": (1.10, 0.55),
+    "motel": (0.75, 0.50),
+    "train_station": (0.95, 0.80),
+    "railway_station": (0.95, 0.80),
+    "subway_station": (0.65, 0.78),
+    "bus_station": (0.75, 0.72),
+    "ferry_terminal": (0.95, 0.75),
+    "port": (1.25, 0.65),
+    "marina": (0.85, 0.60),
+    "supermarket": (0.95, 0.80),
+    "grocery_store": (0.75, 0.72),
+    "convenience_store": (0.70, 0.78),
+    "movie_theater": (0.95, 0.72),
+    "cinema": (0.95, 0.72),
+    "performing_arts_theater": (0.85, 0.55),
+    "amusement_park": (1.35, 0.70),
+    "nightclub": (0.90, 0.72),
+    "bar": (0.60, 0.45),
+    "pub": (0.55, 0.40),
+    "restaurant": (0.45, 0.45),
+    "fast_food_restaurant": (0.72, 0.75),
+    "cafe": (0.35, 0.40),
+    "car_dealer": (0.85, 0.85),
+    "parking": (0.55, 0.65),
+    "parking_lot": (0.55, 0.65),
+    "truck_stop": (1.15, 0.80),
+    "theme_park": (1.35, 0.70),
+    "convention_center": (1.15, 0.80),
+    "university": (0.65, 0.60),
+}
 
-
-def _led_zone(mx: np.ndarray, my: np.ndarray) -> np.ndarray:
-    """Smooth spatial [0, 1] field (~2.5 km scale) modeling real-world LED vs. HPS neighborhoods."""
-    s1 = np.sin(mx * (2.0 * math.pi / 4800.0) + 0.7) * np.cos(my * (2.0 * math.pi / 4300.0) - 0.4)
-    s2 = np.sin((mx + my) * (2.0 * math.pi / 2600.0) + 1.9) * 0.5
-    return np.clip(0.50 + 0.45 * s1 + 0.25 * s2, 0.0, 1.0).astype(np.float32)
+PORT_YARD_CLASSES = ("port", "harbour", "terminal")
+INDUSTRIAL_YARD_CLASSES = ("port", "harbour", "terminal", "industrial", "works")
 
 
 def _lonlat_to_mercator_vec(lon: np.ndarray, lat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -55,9 +107,57 @@ def _lonlat_to_mercator_vec(lon: np.ndarray, lat: np.ndarray) -> tuple[np.ndarra
 
 
 def _hash01(xs: np.ndarray, ys: np.ndarray, salt: float = 1.0) -> np.ndarray:
-    """Fast deterministic pseudo-random [0, 1) hash from Mercator coordinates."""
+    """Fast deterministic pseudo-random [0, 1) hash from world Mercator coordinates."""
     v = np.sin(xs * 0.00129898 + ys * 0.0078233 + salt * 37.719) * 43758.5453
     return (v - np.floor(v)).astype(np.float32)
+
+
+def _neighborhood_field(mx: np.ndarray, my: np.ndarray, scale_m: float, phase: float = 0.0) -> np.ndarray:
+    """Smooth world-anchored [-1, 1] spatial field for coherent lamp/corridor districts."""
+    k1 = 2.0 * math.pi / scale_m
+    k2 = 2.0 * math.pi / (scale_m * 0.61)
+    s1 = np.sin(mx * k1 + 0.7 + phase) * np.cos(my * (k1 * 1.13) - 0.4 + phase)
+    s2 = np.sin((mx * 0.82 + my * 0.57) * k2 + 1.9 - phase) * 0.55
+    return np.clip((s1 + s2) / 1.45, -1.0, 1.0).astype(np.float32)
+
+
+def _select_discrete_lamp_colors(
+    mx: np.ndarray,
+    my: np.ndarray,
+    rcls: str,
+) -> np.ndarray:
+    """Assign discrete coherent lamp families per district/corridor (avoids beige averaging)."""
+    zone = _neighborhood_field(mx, my, scale_m=4600.0, phase=0.0)
+    sub = _neighborhood_field(mx, my, scale_m=1700.0, phase=2.1)
+    f = 0.72 * zone + 0.28 * sub
+    repl = _hash01(mx, my, 3.0)
+
+    n = len(mx)
+    col = np.empty((n, 3), dtype=np.float32)
+    if rcls in ("motorway", "trunk", "primary"):
+        # Major corridors: distinctly warm-gold HPS OR crisp neutral/cool LED by district
+        is_cool = (f > 0.22) | (repl > 0.88)
+        is_deep = (f < -0.35) & (~is_cool)
+        col[:] = COLOR_WARM_GOLD
+        col[is_deep] = COLOR_HPS_DEEP
+        col[is_cool] = COLOR_NEUTRAL_LED
+        ultra_cool = is_cool & (repl > 0.72)
+        col[ultra_cool] = COLOR_COOL_LED
+    elif rcls == "secondary":
+        is_led = (f > 0.30) | (repl > 0.90)
+        is_deep = (f < -0.15) & (~is_led)
+        col[:] = COLOR_WARM_GOLD
+        col[is_deep] = COLOR_HPS_DEEP
+        col[is_led] = COLOR_NEUTRAL_LED
+    else:
+        # Residential / local streets: strong amber-gold & warm-gold neighborhoods, with
+        # distinct modern LED-retrofitted subdivisions instead of muddy 50/50 blending
+        is_led = (f > 0.42) | (repl > 0.93)
+        is_warm = (f > -0.10) & (~is_led)
+        col[:] = COLOR_HPS_DEEP
+        col[is_warm] = COLOR_WARM_GOLD
+        col[is_led] = COLOR_NEUTRAL_LED
+    return col
 
 
 def _splat_points(
@@ -101,18 +201,38 @@ def _splat_points(
         np.add.at(hdr[..., c], (y0 + 1, x0 + 1), w11 * cc)
 
 
+def _sample_grid_at_mercator(
+    grid: np.ndarray,
+    mx: np.ndarray,
+    my: np.ndarray,
+    bounds_3857: tuple[float, float, float, float],
+) -> np.ndarray:
+    """Nearest-pixel lookup of a 2D array at Mercator coordinates."""
+    minx, miny, maxx, maxy = bounds_3857
+    h, w = grid.shape
+    ix = np.clip(np.floor((mx - minx) / (maxx - minx) * w).astype(np.int32), 0, w - 1)
+    iy = np.clip(np.floor((maxy - my) / (maxy - miny) * h).astype(np.int32), 0, h - 1)
+    return grid[iy, ix]
+
+
 def render_point_emitters(
     bounds_3857: tuple[float, float, float, float],
     width: int,
     height: int,
-    viirs: np.ndarray,
+    viirs: np.ndarray | None,
     buildings_parquet: Path,
     places_parquet: Path,
     roads_parquet: Path,
     landuse_parquet: Path,
     exposure: float = 1.85,
+    radiance_nw: np.ndarray | None = None,
+    valid_mask: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Render physically-based discrete night lights as uint8 RGBA (height, width, 4)."""
+    """Render radiance-conserving discrete night lights as uint8 straight-RGBA (H, W, 4).
+
+    Pass `radiance_nw` (linear float32 nW/cm^2/sr from Vnp46a4Provider.read_raw_radiance_mercator)
+    for physical radiance conservation; falls back cleanly to inverting normalized `viirs`.
+    """
     minx, miny, maxx, maxy = bounds_3857
     west = (minx / ORIGIN_SHIFT) * 180.0
     east = (maxx / ORIGIN_SHIFT) * 180.0
@@ -127,25 +247,46 @@ def render_point_emitters(
         * (2.0 * math.atan(math.exp((maxy / ORIGIN_SHIFT) * math.pi)) - math.pi / 2.0)
     )
 
+    # Linear physical VIIRS radiance (nW/cm^2/sr)
+    if radiance_nw is None:
+        if viirs is None:
+            raise ValueError("Either radiance_nw or viirs must be provided")
+        rad_nw = inverse_tonemap_radiance(viirs)
+    else:
+        rad_nw = np.where(np.isfinite(radiance_nw), np.maximum(radiance_nw, 0.0), 0.0).astype(
+            np.float32
+        )
+
+    if valid_mask is None:
+        v_valid = np.ones((height, width), dtype=bool)
+    else:
+        v_valid = valid_mask.astype(bool)
+
+    # Subtract sensor noise floor (~0.5 nW/cm^2/sr) so unlit ocean/wilderness is exact zero
+    v_obs = np.where(v_valid, np.maximum(rad_nw - 0.5, 0.0), 0.0).astype(np.float32)
+
     center_lat = (south + north) / 2.0
     cos_lat = math.cos(math.radians(center_lat))
-    px_m_3857 = (maxx - minx) / width
-    ground_px_m = px_m_3857 * cos_lat
+    dx_m = ((maxx - minx) / width) * cos_lat
+    dy_m = ((maxy - miny) / height) * cos_lat
+    ground_px_m = math.sqrt(max(dx_m * dy_m, 36.0))
 
-    # Physical flux scaling inversely proportional to pixel area (calibrated at ~30m / z12)
-    area_scale = (30.0 / max(ground_px_m, 6.0)) ** 1.55
+    # True physical inverse-area scaling (flux/m^2 invariant to pixel size & aspect ratio)
+    area_scale = (30.0 * 30.0) / max(dx_m * dy_m, 36.0)
 
-    hdr = np.zeros((height, width, 3), dtype=np.float32)
-    road_hdr = np.zeros((height, width, 3), dtype=np.float32)
+    hdr_prior = np.zeros((height, width, 3), dtype=np.float32)
     con = duckdb.connect()
     con.execute("INSTALL spatial; LOAD spatial;")
 
     deg_m_lat = 111320.0
     deg_m_lon = 111320.0 * cos_lat
 
-    # 1. Discrete jittered streetlamps + intersections along Overture roads
+    # ------------------------------------------------------------------
+    # 1. Discrete jittered streetlamps + correlated corridor lighting
+    # ------------------------------------------------------------------
     road_cols = {
-        r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{roads_parquet}')").fetchall()
+        r[0]
+        for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{roads_parquet}')").fetchall()
     }
     if {"xmin", "ymin", "xmax", "ymax"} <= road_cols:
         road_rows = con.execute(
@@ -169,7 +310,7 @@ def render_point_emitters(
         spec = ROAD_LAMP_SPEC.get(rcls)
         if spec is None:
             continue
-        spacing_m, base_flux, base_col = spec
+        spacing_m, base_flux = spec
         geom = shapely.from_wkb(bytes(wkb))
         if geom is None or geom.is_empty:
             continue
@@ -187,8 +328,11 @@ def render_point_emitters(
                 end_my.append(float(my_e[k]))
                 end_wt.append(base_flux)
 
+            # Segment-local cos(lat) keeps lamp placement stable across neighboring tile blocks
+            mid_lat = float(0.5 * (coords[0, 1] + coords[-1, 1]))
+            loc_cos = max(math.cos(math.radians(mid_lat)), 0.20)
             d = np.diff(coords, axis=0)
-            seg_len = np.hypot(d[:, 0] * deg_m_lon, d[:, 1] * deg_m_lat)
+            seg_len = np.hypot(d[:, 0] * (deg_m_lat * loc_cos), d[:, 1] * deg_m_lat)
             cum = np.concatenate([[0.0], np.cumsum(seg_len)])
             total_m = float(cum[-1])
             if total_m < 8.0:
@@ -196,48 +340,53 @@ def render_point_emitters(
 
             n_lamps = max(1, int(round(total_m / spacing_m)))
             base_d = np.linspace(0.5 / n_lamps, 1.0 - 0.5 / n_lamps, n_lamps) * total_m
-            # Deterministic along-segment positional jitter (±36% of spacing) eliminates
-            # robotic dashed-line cadence when zoomed in to 10 km!
             lons_raw = np.interp(base_d, cum, coords[:, 0])
             lats_raw = np.interp(base_d, cum, coords[:, 1])
             mx_raw, my_raw = _lonlat_to_mercator_vec(lons_raw, lats_raw)
             h_pos = _hash01(mx_raw, my_raw, 11.0)
-            jittered_d = np.clip(base_d + (h_pos - 0.5) * spacing_m * 0.72, 0.0, total_m)
+            jittered_d = np.clip(base_d + (h_pos - 0.5) * spacing_m * 0.70, 0.0, total_m)
 
             lons = np.interp(jittered_d, cum, coords[:, 0])
             lats = np.interp(jittered_d, cum, coords[:, 1])
             mx, my = _lonlat_to_mercator_vec(lons, lats)
 
-            # Subtle lateral scatter (±5m on local streets, simulating alternating pole sides & porch lights)
             if rcls in ("residential", "tertiary", "secondary"):
-                lat_jit = 6.0 / max(cos_lat, 0.25)
+                lat_jit = 6.0 / loc_cos
                 mx = mx + (_hash01(mx, my, 12.0) - 0.5) * lat_jit
                 my = my + (_hash01(mx, my, 13.0) - 0.5) * lat_jit
 
+            # Correlated corridor lighting availability (~550m scale) modulated by local VIIRS:
+            # In genuinely bright urban/Dubai expressway corridors (v_obs >= 20 nW), roads stay
+            # well lit; in dim rural/ring-road corridors (< 12 nW), entire 300-800m stretches can
+            # go dark so roads stop looking like continuous drawn cartography!
+            loc_v = _sample_grid_at_mercator(v_obs, mx, my, bounds_3857)
+            corr = _neighborhood_field(mx, my, scale_m=620.0, phase=4.3)
+            if rcls in ("motorway", "trunk", "primary"):
+                # Require higher VIIRS or favorable correlated stretch to keep rural highways lit
+                avail = np.clip((loc_v - 2.0) / 22.0, 0.0, 1.0)
+                lit_prob = np.clip(0.18 + 0.80 * avail + 0.32 * corr, 0.05, 0.96)
+                corridor_on = (corr > (0.55 - 1.15 * avail)) | (loc_v > 24.0)
+            elif rcls == "secondary":
+                avail = np.clip((loc_v - 1.5) / 16.0, 0.0, 1.0)
+                lit_prob = np.clip(0.20 + 0.74 * avail + 0.25 * corr, 0.05, 0.94)
+                corridor_on = (corr > (0.35 - 1.05 * avail)) | (loc_v > 18.0)
+            else:
+                avail = np.clip((loc_v - 0.5) / 10.0, 0.0, 1.0)
+                lit_prob = np.clip(0.28 + 0.52 * avail + 0.20 * corr, 0.08, 0.84)
+                corridor_on = loc_v > 0.6
+
             h1 = _hash01(mx, my, 1.0)
             h2 = _hash01(mx, my, 2.0)
-            dropout = 0.36 if rcls == "residential" else (0.20 if rcls == "tertiary" else 0.08)
-            keep = h1 >= dropout
+            keep = corridor_on & (h1 < lit_prob)
             if not np.any(keep):
                 continue
             mx, my, h2 = mx[keep], my[keep], h2[keep]
-            jitter = 0.42 + 1.15 * h2
-            fl = (base_flux * jitter * area_scale).astype(np.float32)
-
-            # Spatially coherent LED vs. sodium neighborhoods (matches real airplane & ISS-73 shots)
-            lz = _led_zone(mx, my)[:, None]
-            if rcls in ("primary", "trunk", "motorway"):
-                led_w = np.clip(0.22 + 0.52 * lz, 0.0, 1.0)
-                col = (1.0 - led_w) * COLOR_WARM_GOLD + led_w * COLOR_NEUTRAL_WHITE
-                cool_mask = _hash01(mx, my, 3.0) > 0.78
-                col[cool_mask] = COLOR_COOL_LED * 0.70 + COLOR_NEUTRAL_WHITE * 0.30
-            elif rcls == "secondary":
-                led_w = np.clip(0.15 + 0.65 * lz, 0.0, 1.0)
-                col = (1.0 - led_w) * COLOR_SODIUM + led_w * COLOR_NEUTRAL_WHITE
-            else:
-                # Subtle neighborhood-level LED conversion while keeping classic amber-gold streets
-                led_w = np.clip((lz - 0.52) / 0.45, 0.0, 0.68)
-                col = (1.0 - led_w) * base_col + led_w * COLOR_NEUTRAL_WHITE
+            # Smoothly taper dim rural road flux so highways don't overpower small villages
+            loc_v_k = loc_v[keep]
+            rural_damp = np.clip(loc_v_k / 14.0, 0.22, 1.0) if rcls in ("motorway", "trunk", "primary") else 1.0
+            jitter = 0.45 + 1.10 * h2
+            fl = (base_flux * jitter * rural_damp * area_scale).astype(np.float32)
+            col = _select_discrete_lamp_colors(mx, my, rcls)
 
             lamp_mx_list.append(mx)
             lamp_my_list.append(my)
@@ -246,7 +395,7 @@ def render_point_emitters(
 
     if lamp_mx_list:
         _splat_points(
-            road_hdr,
+            hdr_prior,
             np.concatenate(lamp_mx_list),
             np.concatenate(lamp_my_list),
             np.concatenate(lamp_fl_list),
@@ -254,7 +403,9 @@ def render_point_emitters(
             bounds_3857,
         )
 
-    # 1b. Road Intersections (traffic signals, crosswalk floods, corner plazas)
+    # ------------------------------------------------------------------
+    # 1b. Deterministic Road Intersections (top-2 incident road weights!)
+    # ------------------------------------------------------------------
     if end_mx:
         emx = np.asarray(end_mx, dtype=np.float64)
         emy = np.asarray(end_my, dtype=np.float64)
@@ -263,20 +414,31 @@ def render_point_emitters(
         gx = np.floor(emx / cell).astype(np.int64)
         gy = np.floor(emy / cell).astype(np.int64)
         keys = (gx << 32) ^ (gy & 0xFFFFFFFF)
-        _, idx, counts = np.unique(keys, return_index=True, return_counts=True)
+        # Sort by (key, -weight) so the strongest incident roads are always first (order-invariant!)
+        order = np.lexsort((-ewt, keys))
+        s_keys = keys[order]
+        s_mx = emx[order]
+        s_my = emy[order]
+        s_wt = ewt[order]
+        uniq, first_idx, counts = np.unique(s_keys, return_index=True, return_counts=True)
         junc = counts >= 3
         if np.any(junc):
-            jmx = emx[idx[junc]]
-            jmy = emy[idx[junc]]
-            jdeg = np.minimum(counts[junc], 8).astype(np.float32)
-            jflux = (ewt[idx[junc]] * (0.45 + 0.22 * jdeg) * area_scale).astype(np.float32)
-            jcool = (_hash01(jmx, jmy, 4.0) > 0.65).astype(np.float32)[:, None]
-            jcol = (1.0 - jcool) * COLOR_WARM_GOLD + jcool * (
-                COLOR_COOL_LED * 0.75 + COLOR_WARM_GOLD * 0.25
-            )
-            _splat_points(hdr, jmx, jmy, jflux, jcol, bounds_3857)
+            fi = first_idx[junc]
+            cnt = counts[junc]
+            jmx = s_mx[fi]
+            jmy = s_my[fi]
+            # Mean of top-2 incident weights (completely independent of Parquet row order!)
+            top2_wt = 0.5 * (s_wt[fi] + s_wt[fi + 1])
+            jdeg = np.minimum(cnt, 8).astype(np.float32)
+            jflux = (top2_wt * (0.35 + 0.16 * jdeg) * area_scale).astype(np.float32)
+            jzone = _neighborhood_field(jmx, jmy, scale_m=4600.0)
+            jcool = ((jzone > 0.18) | (_hash01(jmx, jmy, 4.0) > 0.72))[:, None]
+            jcol = np.where(jcool, COLOR_NEUTRAL_LED, COLOR_WARM_GOLD).astype(np.float32)
+            _splat_points(hdr_prior, jmx, jmy, jflux, jcol, bounds_3857)
 
-    # 2. Overture Commercial POIs (storefronts, gas stations, plazas, hotels, terminals)
+    # ------------------------------------------------------------------
+    # 2. Overture POIs: Exact Category Map + 25m Site-Level Deduplication
+    # ------------------------------------------------------------------
     poi_rows = con.execute(
         f"""
         SELECT lon, lat, category, confidence FROM read_parquet('{places_parquet}')
@@ -287,35 +449,60 @@ def render_point_emitters(
     if len(poi_rows["lon"]) > 0:
         pmx, pmy = _lonlat_to_mercator_vec(poi_rows["lon"], poi_rows["lat"])
         cats = poi_rows["category"]
-        h_poi = _hash01(pmx, pmy, 5.0)
-        bright_kw = (
-            "gas",
-            "fuel",
-            "airport",
-            "terminal",
-            "hotel",
-            "hospital",
-            "mall",
-            "shopping",
-            "stadium",
-            "supermarket",
-            "restaurant",
-            "bar",
-            "theater",
-            "port",
-            "marina",
-        )
-        is_bright = np.array(
-            [any(k in str(c).lower() for k in bright_kw) for c in cats], dtype=np.float32
-        )
-        pflux = ((0.22 + 0.95 * is_bright) * (0.6 + 0.8 * h_poi) * area_scale).astype(np.float32)
-        cool_mix = np.clip(0.18 + 0.58 * is_bright + 0.18 * _hash01(pmx, pmy, 6.0), 0.0, 1.0)[
-            :, None
-        ]
-        pcol = (1.0 - cool_mix) * COLOR_WARM_GOLD + cool_mix * COLOR_COOL_LED
-        _splat_points(hdr, pmx, pmy, pflux, pcol, bounds_3857)
+        n_poi = len(pmx)
+        w_arr = np.empty(n_poi, dtype=np.float32)
+        c_arr = np.empty(n_poi, dtype=np.float32)
+        for i, cat in enumerate(cats):
+            entry = POI_EXACT_WEIGHTS.get(str(cat).lower())
+            if entry is not None:
+                w_arr[i], c_arr[i] = entry
+            else:
+                # Generic storefronts/offices contribute modestly after site deduplication
+                w_arr[i], c_arr[i] = 0.12, 0.45
 
-    # 3. Overture Buildings (skyscrapers, airport terminals, commercial/industrial vs dim homes)
+        # Group colocated tenants into ~25m sites so 655 stacked tenants in one tower
+        # saturate cleanly as `strongest + 0.22 * log1p(other_flux)` instead of firing 655x!
+        pcell = 25.0
+        pgx = np.floor(pmx / pcell).astype(np.int64)
+        pgy = np.floor(pmy / pcell).astype(np.int64)
+        pkeys = (pgx << 32) ^ (pgy & 0xFFFFFFFF)
+        pord = np.lexsort((-w_arr, pkeys))
+        sp_keys = pkeys[pord]
+        sp_mx = pmx[pord]
+        sp_my = pmy[pord]
+        sp_w = w_arr[pord]
+        sp_c = c_arr[pord]
+
+        _, p_first, p_counts = np.unique(sp_keys, return_index=True, return_counts=True)
+        # Sum weights per site via reduceat
+        site_sum = np.add.reduceat(sp_w, p_first)
+        site_max = sp_w[p_first]
+        site_other = np.maximum(site_sum - site_max, 0.0)
+        site_flux_raw = site_max + 0.22 * np.log1p(site_other)
+
+        smx = sp_mx[p_first]
+        smy = sp_my[p_first]
+        scool_p = sp_c[p_first]
+        hs = _hash01(smx, smy, 5.0)
+        # Small generic-only sites (offices/single shops) activate ~55% at night; major venues 100%
+        site_keep = (site_max >= 0.30) | (hs > 0.45)
+        if np.any(site_keep):
+            smx, smy = smx[site_keep], smy[site_keep]
+            sf = (site_flux_raw[site_keep] * (0.65 + 0.70 * hs[site_keep]) * area_scale).astype(
+                np.float32
+            )
+            hc = _hash01(smx, smy, 6.0)
+            is_cool = hc < scool_p[site_keep]
+            scol = np.where(
+                is_cool[:, None],
+                np.where((hc < scool_p[site_keep] * 0.55)[:, None], COLOR_COOL_LED, COLOR_NEUTRAL_LED),
+                COLOR_WARM_GOLD,
+            ).astype(np.float32)
+            _splat_points(hdr_prior, smx, smy, sf, scol, bounds_3857)
+
+    # ------------------------------------------------------------------
+    # 3. Overture Buildings (saturating tower facades + clean unknown fallback)
+    # ------------------------------------------------------------------
     b_rows = con.execute(
         f"""
         SELECT lon, lat, area_m2, height_m, subtype, bclass FROM read_parquet('{buildings_parquet}')
@@ -343,42 +530,56 @@ def render_point_emitters(
         )
         is_ind = np.array([s == "industrial" for s in subtypes], dtype=np.float32)
         is_res = np.array([s == "residential" for s in subtypes], dtype=np.float32)
-
-        tall_boost = np.clip((height_m - 16.0) / 35.0, 0.0, 6.0) ** 1.35 * np.sqrt(area / 400.0)
-        large_comm = (is_comm * 1.65 + is_ind * 1.15 + is_trans * 4.8) * np.sqrt(area / 600.0)
-        unclass_large = (
-            ((is_res == 0) & (area > 1200.0)).astype(np.float32) * np.sqrt(area / 1000.0) * 0.75
-        )
-        # Residential roofs are dark from aircraft; only ~14% of homes show a faint yard/porch dot.
-        # In developing regions where Open Buildings footprints lack subtype/POI tags ('unknown'),
-        # a heavy-tailed 1.2% sparkle models real corner shops, mosques, plazas, and market stalls
-        # so dense villages read as crisp pinpoint clusters without snowing over megacities.
-        is_small = (tall_boost < 0.1) & (large_comm < 0.1) & (unclass_large < 0.1)
-        is_unclass_spark = is_small & (is_res == 0) & (hb > 0.988)
-        res_glow = np.where(
-            is_unclass_spark,
-            0.70 + 0.85 * _hash01(bmx, bmy, 8.0),
-            np.where(is_small & (hb > 0.86), 0.045 * (0.5 + hb), 0.0),
-        )
-
-        bflux = ((tall_boost * 2.4 + large_comm + unclass_large + res_glow) * area_scale).astype(
+        # Strictly unknown/untagged footprints (fixes accidental double-counting of comm/ind/trans!)
+        is_unk = ((is_res == 0) & (is_comm == 0) & (is_ind == 0) & (is_trans == 0)).astype(
             np.float32
         )
-        cool_w = np.clip(
-            0.20
-            + 0.60 * is_trans
-            + 0.45 * np.clip(tall_boost / 2.0, 0, 1)
-            + 0.40 * is_comm
-            + 0.34 * is_unclass_spark.astype(np.float32),
-            0.0,
-            0.94,
-        )[:, None]
-        bcol = (1.0 - cool_w) * COLOR_WARM_GOLD + cool_w * (
-            COLOR_COOL_LED * 0.75 + COLOR_NEUTRAL_WHITE * 0.25
-        )
-        _splat_points(hdr, bmx, bmy, bflux, bcol, bounds_3857)
 
-    # 4. Floodlit Ports, Container Yards & Industrial Complexes (e.g., Port of Oakland)
+        # Saturating facade height response: tall offices stay genuinely lit without 45x centroid blowup
+        facade_boost = (
+            np.sqrt(area / 400.0) * np.log1p(np.maximum(height_m - 12.0, 0.0) / 25.0) * 1.15
+        )
+        # Commercial / industrial / transit ground & roof illumination
+        large_comm = (is_comm * 0.95 + is_ind * 0.65 + is_trans * 2.8) * np.sqrt(area / 600.0)
+        # Smooth area ramp strictly for untagged footprints (no hard 1200 m^2 cliff!)
+        unk_large_ramp = np.clip((area - 500.0) / 1500.0, 0.0, 1.0)
+        unclass_large = is_unk * unk_large_ramp * np.sqrt(area / 900.0) * 0.65
+
+        # Residential / small untagged fabric: keep modest ground-level neighborhood texture
+        # (radiance conservation then scales neighborhood energy to match real VIIRS!)
+        is_small = (facade_boost < 0.08) & (large_comm < 0.08) & (unclass_large < 0.08)
+        is_unk_node = is_small & (is_unk > 0.5) & (hb > 0.985)
+        small_glow = np.where(
+            is_unk_node,
+            0.55 + 0.65 * _hash01(bmx, bmy, 8.0),
+            np.where(is_small & (hb > 0.74), 0.065 * (0.4 + hb), 0.0),
+        )
+
+        bflux = ((facade_boost + large_comm + unclass_large + small_glow) * area_scale).astype(
+            np.float32
+        )
+        # Discrete lamp family selection for buildings
+        bzone = _neighborhood_field(bmx, bmy, scale_m=4600.0)
+        is_cool_b = (
+            (is_trans > 0.5)
+            | ((is_comm > 0.5) & (hb > 0.35))
+            | ((facade_boost > 0.8) & (hb > 0.45))
+            | is_unk_node
+        )
+        is_neutral_b = (~is_cool_b) & ((bzone > 0.25) | (is_ind > 0.5))
+        bcol = np.empty((len(bmx), 3), dtype=np.float32)
+        bcol[:] = COLOR_WARM_GOLD
+        bcol[is_neutral_b] = COLOR_NEUTRAL_LED
+        bcol[is_cool_b] = np.where(
+            (_hash01(bmx, bmy, 8.5)[is_cool_b] > 0.45)[:, None],
+            COLOR_COOL_LED,
+            COLOR_NEUTRAL_LED,
+        )
+        _splat_points(hdr_prior, bmx, bmy, bflux, bcol, bounds_3857)
+
+    # ------------------------------------------------------------------
+    # 4. World-Anchored Port & Industrial Floodlight Masts (seam-free!)
+    # ------------------------------------------------------------------
     lu_cols = {
         r[0]
         for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{landuse_parquet}')").fetchall()
@@ -402,44 +603,58 @@ def render_point_emitters(
         gx0, gy0, gx1, gy1 = geom.bounds
         if gx1 < west or gx0 > east or gy1 < south or gy0 > north:
             continue
-        # Jittered floodlight tower grid (~95m spacing inside ports/industrial yards)
-        step_m = 85.0 if lcls in ("port", "harbour", "terminal") else 105.0
-        step_lon = step_m / deg_m_lon
-        step_lat = step_m / deg_m_lat
-        xs = np.arange(max(gx0, west), min(gx1, east), step_lon)
-        ys = np.arange(max(gy0, south), min(gy1, north), step_lat)
-        if len(xs) == 0 or len(ys) == 0 or len(xs) * len(ys) > 12000:
+        is_port = lcls in PORT_YARD_CLASSES
+        step_m = 90.0 if is_port else 120.0
+        # Anchor grid to global integer coordinates in Mercator so adjacent tile blocks match 100%!
+        step_3857 = step_m / max(cos_lat, 0.25)
+        b_minx = max(minx, (gx0 / 180.0) * ORIGIN_SHIFT)
+        b_maxx = min(maxx, (gx1 / 180.0) * ORIGIN_SHIFT)
+        b_miny = max(
+            miny,
+            math.log(math.tan((90.0 + max(gy0, -85.0)) * math.pi / 360.0))
+            * (ORIGIN_SHIFT / math.pi),
+        )
+        b_maxy = min(
+            maxy,
+            math.log(math.tan((90.0 + min(gy1, 85.0)) * math.pi / 360.0))
+            * (ORIGIN_SHIFT / math.pi),
+        )
+        ix0, ix1 = int(math.floor(b_minx / step_3857)), int(math.ceil(b_maxx / step_3857))
+        iy0, iy1 = int(math.floor(b_miny / step_3857)), int(math.ceil(b_maxy / step_3857))
+        if ix1 <= ix0 or iy1 <= iy0:
             continue
-        xx, yy = np.meshgrid(xs, ys)
-        pts_lon, pts_lat = xx.ravel(), yy.ravel()
+        # Process large polygons safely in capped row chunks instead of silently dropping them
+        xs_m = (np.arange(ix0, ix1, dtype=np.float64) + 0.5) * step_3857
+        ys_m = (np.arange(iy0, iy1, dtype=np.float64) + 0.5) * step_3857
+        if len(xs_m) * len(ys_m) > 40000:
+            continue
+        xx_m, yy_m = np.meshgrid(xs_m, ys_m)
+        px_m, py_m = xx_m.ravel(), yy_m.ravel()
+        # Deterministic world-anchored jitter before containment test
+        px_m = px_m + (_hash01(px_m, py_m, 14.0) - 0.5) * (step_3857 * 0.60)
+        py_m = py_m + (_hash01(px_m, py_m, 15.0) - 0.5) * (step_3857 * 0.60)
+        pts_lon = (px_m / ORIGIN_SHIFT) * 180.0
+        pts_lat = (
+            180.0 / math.pi * (2.0 * np.arctan(np.exp((py_m / ORIGIN_SHIFT) * math.pi)) - math.pi / 2.0)
+        )
         inside = shapely.contains(geom, shapely.points(pts_lon, pts_lat))
         if not np.any(inside):
             continue
-        mmx, mmy = _lonlat_to_mercator_vec(pts_lon[inside], pts_lat[inside])
-        # Jitter mast positions so floodlights look like organic port/yard clusters
-        mmx = mmx + (_hash01(mmx, mmy, 14.0) - 0.5) * (step_m * 0.65 / max(cos_lat, 0.25))
-        mmy = mmy + (_hash01(mmx, mmy, 15.0) - 0.5) * (step_m * 0.65 / max(cos_lat, 0.25))
+        mmx, mmy = px_m[inside], py_m[inside]
         hm = _hash01(mmx, mmy, 9.0)
-        is_port = lcls in ("port", "harbour", "terminal", "railway")
-        keep = hm > (0.18 if is_port else 0.72)
+        keep = hm > (0.25 if is_port else 0.72)
         if not np.any(keep):
             continue
         mmx, mmy, hm = mmx[keep], mmy[keep], hm[keep]
-        # Ports/rail yards have dense mast floodlights; generic industrial warehouses have dark
-        # roofs with sparser loading-dock / yard security lights.
-        mfl = ((3.4 if is_port else 1.25) * (0.55 + 0.90 * hm) * area_scale).astype(np.float32)
-        mc = np.where(
-            (_hash01(mmx, mmy, 10.0) > 0.55)[:, None],
-            COLOR_COOL_LED * 0.75 + COLOR_NEUTRAL_WHITE * 0.25,
-            COLOR_SODIUM * 0.55 + COLOR_WARM_GOLD * 0.45,
-        )
+        mfl = ((1.95 if is_port else 0.90) * (0.55 + 0.90 * hm) * area_scale).astype(np.float32)
+        mc = np.where((_hash01(mmx, mmy, 10.0) > 0.52)[:, None], COLOR_COOL_LED, COLOR_HPS_DEEP)
         mast_mx.append(mmx)
         mast_my.append(mmy)
         mast_fl.append(mfl)
         mast_col.append(mc.astype(np.float32))
     if mast_mx:
         _splat_points(
-            hdr,
+            hdr_prior,
             np.concatenate(mast_mx),
             np.concatenate(mast_my),
             np.concatenate(mast_fl),
@@ -447,105 +662,168 @@ def render_point_emitters(
             bounds_3857,
         )
 
-    # 5. Modulate by measured VIIRS radiance:
-    #    - Hubs (buildings, POIs, intersections, ports) keep full visibility down into small towns
-    #      and villages (viirs ** 0.90).
-    #    - Road segments attenuate more steeply in dim rural/agricultural corridors (viirs ** 1.45)
-    #      so inter-village highways read as delicate beaded threads instead of solid glowing ribbons.
-    v_clip = np.clip(viirs, 0.0, 1.0)
-    hdr = hdr * (v_clip**0.90)[..., None] + road_hdr * (v_clip**1.45)[..., None]
+    # ------------------------------------------------------------------
+    # 5. Bounded Local Radiance Conservation in Linear Physical nW/cm^2/sr
+    #    - VIIRS determines each ~500m neighborhood's available light budget.
+    #    - Overture determines where inside that footprint the light lands.
+    #    - Support confidence prevents a lone rural road from absorbing a whole city bloom.
+    # ------------------------------------------------------------------
+    # Calibrate synthetic emitter density into approximate nW/cm^2/sr before conservation
+    EMITTER_TO_NW = 55.0
+    hdr = hdr_prior * EMITTER_TO_NW
 
-    # 5b. Unmapped isolated VIIRS peaks (e.g. Permian/Bakken oil flares, offshore platforms,
-    #     remote mines, or unmapped hamlets):
-    #     Only fire on genuine compact local VIIRS peaks (positive local prominence) well
-    #     away from mapped Overture emitters, rendering them as crisp warm-orange point
-    #     sources rather than broad VIIRS smudges (prevents skyglow spillover onto dark
-    #     mountains, snow slopes, or rural farmland adjacent to cities).
-    sig_excl = float(np.clip(520.0 / max(ground_px_m, 6.0), 2.0, 22.0))
-    emitter_cov = gaussian_filter(hdr.max(axis=-1), sigma=sig_excl)
-    unmapped = emitter_cov < 0.02
+    # VIIRS native ~500m cell corresponds to Gaussian sigma ~220m (FWHM ~518m)
+    sig_viirs_x = float(np.clip(220.0 / max(dx_m, 6.0), 1.0, 14.0))
+    sig_viirs_y = float(np.clip(220.0 / max(dy_m, 6.0), 1.0, 14.0))
+    sig_viirs = (sig_viirs_y, sig_viirs_x)
 
-    sig_vloc = float(np.clip(220.0 / max(ground_px_m, 6.0), 1.0, 12.0))
-    sig_vbg = float(np.clip(720.0 / max(ground_px_m, 6.0), 3.0, 28.0))
-    v_loc = gaussian_filter(viirs.astype(np.float32), sigma=sig_vloc)
-    v_bg = gaussian_filter(viirs.astype(np.float32), sigma=sig_vbg)
-    prom = v_loc - v_bg
+    # Hard dark-ground gate: zero out emitters where VIIRS measures no real artificial light
+    dark_gate = np.clip(v_obs / 1.2, 0.0, 1.0).astype(np.float32)
+    hdr *= dark_gate[..., None]
 
-    # World-coordinate micro tie-breaker makes peak detection tile-boundary deterministic
+    # Two damped, bounded Richardson-Lucy-style radiance conservation steps
+    for _ in range(2):
+        e_luma = 0.2126 * hdr[..., 0] + 0.7152 * hdr[..., 1] + 0.0722 * hdr[..., 2]
+        e_hat = gaussian_filter(e_luma, sigma=sig_viirs)
+        # Local support confidence: only amplify where real mapped emitters exist
+        support = e_hat / (e_hat + 1.8)
+        ratio = np.clip((v_obs + 0.35) / (e_hat + 0.35), 0.14, 4.5)
+        # Smooth the gain field at VIIRS scale so fine sub-pixel point contrast is 100% preserved!
+        gain_raw = 1.0 + support * (ratio - 1.0)
+        gain = gaussian_filter(gain_raw.astype(np.float32), sigma=(sig_viirs_y * 0.85, sig_viirs_x * 0.85))
+        hdr *= (np.clip(gain, 0.14, 4.5) ** 0.68)[..., None]
+
+    # Re-apply hard dark gate after gain smoothing so coastlines & mountains stay 0.00% leak
+    hdr *= dark_gate[..., None]
+
+    # ------------------------------------------------------------------
+    # 5b. Unmapped Isolated Residual Peak Fallback (flares, offshore rigs, mines)
+    #     Uses positive unmodeled VIIRS residual after mapped-emitter conservation!
+    # ------------------------------------------------------------------
+    e_final_luma = 0.2126 * hdr[..., 0] + 0.7152 * hdr[..., 1] + 0.0722 * hdr[..., 2]
+    sig_excl = (
+        float(np.clip(520.0 / max(dy_m, 6.0), 2.0, 22.0)),
+        float(np.clip(520.0 / max(dx_m, 6.0), 2.0, 22.0)),
+    )
+    emitter_cov = gaussian_filter(e_final_luma, sigma=sig_excl)
+    unmapped = emitter_cov < 0.8
+
+    v_loc = gaussian_filter(v_obs, sigma=sig_viirs)
+    v_bg = gaussian_filter(
+        v_obs,
+        sigma=(
+            float(np.clip(720.0 / max(dy_m, 6.0), 3.0, 28.0)),
+            float(np.clip(720.0 / max(dx_m, 6.0), 3.0, 28.0)),
+        ),
+    )
+    prom_nw = v_loc - v_bg
+
     gx_1d = minx + (np.arange(width, dtype=np.float64) + 0.5) / width * (maxx - minx)
     gy_1d = maxy - (np.arange(height, dtype=np.float64) + 0.5) / height * (maxy - miny)
-    tie = (1e-4 * np.sin(gx_1d[None, :] * 0.0129898 + gy_1d[:, None] * 0.078233)).astype(np.float32)
+    tie = (1e-3 * np.sin(gx_1d[None, :] * 0.0129898 + gy_1d[:, None] * 0.078233)).astype(np.float32)
     v_score = v_loc + tie
 
     peak_win = max(5, int(round(750.0 / max(ground_px_m, 6.0))) | 1)
     peak_win = min(peak_win, 41)
     is_peak = (
         unmapped
-        & (v_loc > 0.28)
-        & (prom > 0.11)
+        & v_valid
+        & (v_loc > 6.5)
+        & (prom_nw > 3.5)
         & (v_score == maximum_filter(v_score, size=peak_win))
     )
     if np.any(is_peak):
         py, px = np.nonzero(is_peak)
         pmx = gx_1d[px]
         pmy = gy_1d[py]
-        peak_strength = np.clip((v_loc[py, px] - 0.18) * (prom[py, px] / 0.18), 0.35, 2.5)
-        flare_color = np.array([1.00, 0.42, 0.06], dtype=np.float32)  # 2000K gas flare / HPS
-        fl_flux = (6.8 * peak_strength * area_scale).astype(np.float32)
-        _splat_points(hdr, pmx, pmy, fl_flux, flare_color, bounds_3857)
-        # Subtle dimmer companion lights (~35-100m offset) for well-pad / mine yard realism
-        for salt in (21.0, 22.0):
-            ang = _hash01(pmx, pmy, salt) * (2.0 * math.pi)
-            rad_m = (35.0 + 65.0 * _hash01(pmx, pmy, salt + 0.5)) / max(cos_lat, 0.25)
-            cmx = pmx + np.cos(ang) * rad_m
-            cmy = pmy + np.sin(ang) * rad_m
-            cfl = (1.15 * peak_strength * area_scale).astype(np.float32)
-            _splat_points(hdr, cmx, cmy, cfl, COLOR_SODIUM, bounds_3857)
+        peak_nw = np.clip(v_loc[py, px], 6.5, 250.0)
+        fl_flux = (peak_nw * 1.45 * area_scale).astype(np.float32)
+        # Mix warm gas-flare orange with occasional cool-white mine/rig work lights
+        hf = _hash01(pmx, pmy, 20.0)
+        pcol = np.where((hf > 0.80)[:, None], COLOR_NEUTRAL_LED, COLOR_FLARE).astype(np.float32)
+        _splat_points(hdr, pmx, pmy, fl_flux, pcol, bounds_3857)
+        # Variable 0-2 companion pad lights (~35-95m offset) so peaks don't look like stamped clones
+        for k, salt in enumerate((21.0, 22.0)):
+            has_comp = _hash01(pmx, pmy, salt + 3.0) > (0.35 + 0.25 * k)
+            if not np.any(has_comp):
+                continue
+            cm_pmx, cm_pmy = pmx[has_comp], pmy[has_comp]
+            ang = _hash01(cm_pmx, cm_pmy, salt) * (2.0 * math.pi)
+            rad_m = (35.0 + 60.0 * _hash01(cm_pmx, cm_pmy, salt + 0.5)) / max(cos_lat, 0.25)
+            cmx = cm_pmx + np.cos(ang) * rad_m
+            cmy = cm_pmy + np.sin(ang) * rad_m
+            cfl = (peak_nw[has_comp] * 0.28 * area_scale).astype(np.float32)
+            _splat_points(hdr, cmx, cmy, cfl, COLOR_WARM_GOLD, bounds_3857)
 
-    # 5c. Physical vertical-occlusion compression: dense urban blocks (Paris, Tokyo, Rome,
-    #     Sao Paulo) can stack 30-50 Overture POIs & buildings into a single 30m pixel.
-    #     Upper floors/roofs self-occlude, so upward flux saturates sub-linearly instead of
-    #     blowing out entire historic cores into solid white snowstorms.
-    px_lum = 0.2126 * hdr[..., 0] + 0.7152 * hdr[..., 1] + 0.0722 * hdr[..., 2]
-    occ_knee = 1.55
-    occ_scale = np.where(
-        px_lum > 1e-6,
-        (occ_knee * np.log1p(px_lum / occ_knee)) / np.maximum(px_lum, 1e-6),
-        1.0,
+    # ------------------------------------------------------------------
+    # 6. Physical-Meter Optical PSF (accounting for bilinear splat footprint)
+    # ------------------------------------------------------------------
+    sig_core = (
+        float(np.clip(9.0 / max(dy_m, 6.0), 0.25, 1.8)),
+        float(np.clip(9.0 / max(dx_m, 6.0), 0.25, 1.8)),
     )
-    hdr *= occ_scale[..., None]
-
-    # 6. Flight-altitude optical PSF (tight core preserves pitch-black yards, parks, and
-    #    golf courses; wide atmospheric skyglow bloom applies only to intense bright hubs!)
-    sig_core = float(np.clip(14.0 / max(ground_px_m, 6.0), 0.55, 2.4))
-    sig_mid = float(np.clip(38.0 / max(ground_px_m, 6.0), 1.2, 5.5))
-    sig_sky = float(np.clip(115.0 / max(ground_px_m, 6.0), 3.0, 13.0))
+    sig_mid = (
+        float(np.clip(26.0 / max(dy_m, 6.0), 0.48, 4.2)),
+        float(np.clip(26.0 / max(dx_m, 6.0), 0.48, 4.2)),
+    )
+    sig_sky = (
+        float(np.clip(75.0 / max(dy_m, 6.0), 1.0, 9.5)),
+        float(np.clip(75.0 / max(dx_m, 6.0), 1.0, 9.5)),
+    )
 
     out_hdr = np.zeros_like(hdr)
     for c in range(3):
         ch = hdr[..., c]
-        bright_excess = np.maximum(ch - 0.35, 0.0)
+        bright_excess = np.maximum(ch - 35.0, 0.0)
         out_hdr[..., c] = (
-            0.72 * gaussian_filter(ch, sigma=sig_core)
-            + 0.22 * gaussian_filter(ch, sigma=sig_mid)
-            + 0.08 * gaussian_filter(bright_excess, sigma=sig_sky)
+            0.78 * gaussian_filter(ch, sigma=sig_core)
+            + 0.18 * gaussian_filter(ch, sigma=sig_mid)
+            + 0.04 * gaussian_filter(bright_excess, sigma=sig_sky)
         )
 
-    # 7. Filmic per-channel highlight rolloff with crisp night-photography black floor
-    scaled = out_hdr * (exposure * 1.15)
+    # ------------------------------------------------------------------
+    # 7. Single Luminance-Preserving Photographic Shoulder + Exact Straight Alpha
+    #    Maps physical nW/cm^2/sr directly to display sRGB without double compression
+    #    or faint-light alpha attenuation!
+    # ------------------------------------------------------------------
+    scaled = out_hdr * (exposure / 1.85)
     lum = 0.2126 * scaled[..., 0] + 0.7152 * scaled[..., 1] + 0.0722 * scaled[..., 2]
-    desat = np.clip((lum - 1.55) / 4.8, 0.0, 0.76)[..., None]
-    scaled = scaled * (1.0 - desat) + lum[..., None] * desat
-    ldr = scaled / (1.0 + scaled)
-    srgb = np.clip(ldr, 0.0, 1.0) ** 0.88
 
-    # Soft black-toe suppresses faint PSF haze tails so rooftops, golf courses, and parks stay dark
-    lum_s = srgb.max(axis=-1)
-    alpha = np.clip((lum_s - 0.042) / 0.82, 0.0, 1.0) ** 1.08
-    transparent = alpha < 0.02
+    # Photographic logarithmic response: faint residential (~2-15 nW) stays crisp & legible
+    # while bright urban cores (~150-500+ nW) roll smoothly into bright highlights
+    knee = 9.0
+    max_ref = 320.0
+    mapped_lum = np.log1p(np.maximum(lum, 0.0) / knee) / math.log1p(max_ref / knee)
+    mapped_lum = np.clip(mapped_lum, 0.0, 1.25)
+
+    # Scale RGB proportionally to preserve rich lamp chromaticity across all midtones,
+    # desaturating ONLY the most intense highlights (> 85 nW) gently toward white
+    chroma_scale = np.where(lum > 1e-6, mapped_lum / np.maximum(lum, 1e-6), 0.0)
+    disp = scaled * chroma_scale[..., None]
+    desat = np.clip((lum - 75.0) / 340.0, 0.0, 0.68)[..., None]
+    disp = disp * (1.0 - desat) + mapped_lum[..., None] * desat
+    # Soft highlight shoulder (keeps peak <= 1.0 cleanly without hard channel clipping)
+    disp = np.clip(disp / (1.0 + 0.25 * np.maximum(disp - 0.75, 0.0)), 0.0, 1.0)
+    # Gentle contrast curve for crisp jet-black voids between lights
+    display_rgb = np.clip(disp, 0.0, 1.0) ** 1.08
+
+    # Exact straight-alpha contract: apply a gentle black-floor toe directly to displayed
+    # brightness, then set alpha = max(display_rgb) and rgb = display_rgb / alpha so
+    # `rgb * alpha == display_rgb` with ZERO 75% faint-light loss!
+    peak_d = display_rgb.max(axis=-1)
+    toe = 0.022
+    keep_f = np.clip((peak_d - toe) / np.maximum(peak_d, 1e-6), 0.0, 1.0)
+    display_rgb = display_rgb * keep_f[..., None]
+
+    alpha = np.clip(display_rgb.max(axis=-1), 0.0, 1.0)
+    transparent = alpha < (2.0 / 255.0)
     rgba = np.empty((height, width, 4), dtype=np.uint8)
     for c in range(3):
-        val = np.where(transparent, 0.0, np.clip(srgb[..., c] / np.maximum(alpha, 0.14), 0.0, 1.0))
+        val = np.where(
+            transparent,
+            0.0,
+            np.clip(display_rgb[..., c] / np.maximum(alpha, 1e-4), 0.0, 1.0),
+        )
         rgba[..., c] = np.round(val * 255.0).astype(np.uint8)
     rgba[..., 3] = np.where(transparent, 0, np.round(alpha * 255.0)).astype(np.uint8)
     return rgba

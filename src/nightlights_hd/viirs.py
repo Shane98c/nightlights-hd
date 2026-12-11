@@ -47,8 +47,21 @@ def tonemap_radiance(
     return np.clip(mapped, 0.0, 1.0).astype(np.float32)
 
 
+def inverse_tonemap_radiance(
+    norm: np.ndarray,
+    noise_floor: float = 0.5,
+    log_knee: float = 5.0,
+    saturation_cap: float = 400.0,
+) -> np.ndarray:
+    """Invert `tonemap_radiance` back to approximate linear radiance (nW/cm^2/sr)."""
+    n = np.clip(norm.astype(np.float32), 0.0, 1.0)
+    denom = math.log1p((saturation_cap - noise_floor) / log_knee)
+    rad = noise_floor + log_knee * np.expm1(n * denom)
+    return np.where(n > 1e-4, rad, 0.0).astype(np.float32)
+
+
 class ViirsProvider(ABC):
-    """Abstract base for sampling normalized VIIRS intensity [0, 1] on an EPSG:3857 grid."""
+    """Abstract base for sampling VIIRS intensity on an EPSG:3857 grid."""
 
     @abstractmethod
     def read_mercator(
@@ -57,7 +70,27 @@ class ViirsProvider(ABC):
         width: int,
         height: int,
     ) -> np.ndarray:
-        """Return float32 array (height, width) in [0, 1]."""
+        """Return perceptual normalized float32 array (height, width) in [0, 1]."""
+
+    def read_raw_radiance_mercator(
+        self,
+        bounds_3857: tuple[float, float, float, float],
+        width: int,
+        height: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return linear physical radiance (nW/cm^2/sr) and boolean validity mask."""
+        norm = self.read_mercator(bounds_3857, width, height)
+        rad = inverse_tonemap_radiance(norm)
+        return rad, np.ones_like(rad, dtype=bool)
+
+    def has_lit_pixels(
+        self,
+        bounds_3857: tuple[float, float, float, float],
+        min_radiance_nw: float = 0.8,
+    ) -> bool:
+        """Fast conservative check for whether any lit VIIRS pixel exists inside bounds_3857."""
+        rad, _ = self.read_raw_radiance_mercator(bounds_3857, 256, 256)
+        return float(rad.max()) >= min_radiance_nw
 
     @abstractmethod
     def attribution(self) -> str:
@@ -165,12 +198,12 @@ class GeoTiffViirsProvider(ViirsProvider):
     def attribution(self) -> str:
         return self._label
 
-    def read_mercator(
+    def read_raw_radiance_mercator(
         self,
         bounds_3857: tuple[float, float, float, float],
         width: int,
         height: int,
-    ) -> np.ndarray:
+    ) -> tuple[np.ndarray, np.ndarray]:
         minx, miny, maxx, maxy = bounds_3857
         dst = np.zeros((height, width), dtype=np.float32)
         dst_transform = from_bounds(minx, miny, maxx, maxy, width, height)
@@ -182,16 +215,31 @@ class GeoTiffViirsProvider(ViirsProvider):
                 src_crs=src.crs,
                 dst_transform=dst_transform,
                 dst_crs=CRS.from_epsg(3857),
-                resampling=Resampling.cubic,
-                dst_nodata=0.0,
+                resampling=Resampling.bilinear,
+                dst_nodata=-999.0,
             )
-        return tonemap_radiance(dst, self.noise_floor, self.log_knee, self.saturation_cap)
+        valid = np.isfinite(dst) & (dst > -500.0)
+        rad = np.where(valid, np.maximum(dst, 0.0), 0.0).astype(np.float32)
+        return rad, valid
+
+    def read_mercator(
+        self,
+        bounds_3857: tuple[float, float, float, float],
+        width: int,
+        height: int,
+    ) -> np.ndarray:
+        rad, _ = self.read_raw_radiance_mercator(bounds_3857, width, height)
+        return tonemap_radiance(rad, self.noise_floor, self.log_knee, self.saturation_cap)
 
 
 class Vnp46a4Provider(ViirsProvider):
     """NASA Black Marble VNP46A4 Collection 2.0 annual HDF5 provider (requires EARTHDATA_TOKEN)."""
 
-    DATASET_PATH = "HDFEOS/GRIDS/VIIRS_Grid_DNB_2d/Data Fields/AllAngle_Composite_Snow_Free"
+    DATASET_MAP = {
+        "all_angle": "HDFEOS/GRIDS/VIIRS_Grid_DNB_2d/Data Fields/AllAngle_Composite_Snow_Free",
+        "near_nadir": "HDFEOS/GRIDS/VIIRS_Grid_DNB_2d/Data Fields/NearNadir_Composite_Snow_Free",
+    }
+    DATASET_PATH = DATASET_MAP["all_angle"]
 
     def __init__(
         self,
@@ -201,19 +249,24 @@ class Vnp46a4Provider(ViirsProvider):
         noise_floor: float = 0.5,
         log_knee: float = 5.0,
         saturation_cap: float = 400.0,
+        composite: str = "all_angle",
     ) -> None:
         self.year = year
         self.token = token or os.environ.get("EARTHDATA_TOKEN")
         self.noise_floor = noise_floor
         self.log_knee = log_knee
         self.saturation_cap = saturation_cap
+        if composite not in self.DATASET_MAP:
+            raise ValueError(f"Unknown VNP46A4 composite: {composite}")
+        self.composite = composite
+        self.dataset_path = self.DATASET_MAP[composite]
         self.cache_dir = (cache_dir or Path("cache")) / "vnp46a4" / str(year)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._session = requests.Session()
         if self.token:
             self._session.headers["Authorization"] = f"Bearer {self.token}"
         self._tile_url_cache: dict[tuple[int, int], str | None] = {}
-        self._tile_array_cache: dict[tuple[int, int], np.ndarray | None] = {}
+        self._tile_array_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray] | None] = {}
 
     def attribution(self) -> str:
         return f"NASA Black Marble VNP46A4 Collection 2.0 ({self.year})"
@@ -290,7 +343,7 @@ class Vnp46a4Provider(ViirsProvider):
             return
         raise RuntimeError(f"Too many redirects downloading {url}")
 
-    def _load_hv_tile(self, h: int, v: int) -> np.ndarray | None:
+    def _load_hv_tile(self, h: int, v: int) -> tuple[np.ndarray, np.ndarray] | None:
         key = (h, v)
         if key in self._tile_array_cache:
             return self._tile_array_cache[key]
@@ -311,7 +364,7 @@ class Vnp46a4Provider(ViirsProvider):
             self._download_with_earthdata_auth(url, local)
 
         with h5py.File(local, "r") as hf:
-            ds = hf[self.DATASET_PATH]
+            ds = hf[self.dataset_path]
             raw = ds[:].astype(np.float32)
             fill = ds.attrs.get("_FillValue", 65535.0)
             if isinstance(fill, np.ndarray):
@@ -322,17 +375,49 @@ class Vnp46a4Provider(ViirsProvider):
             offset = ds.attrs.get("add_offset", 0.0)
             if isinstance(offset, np.ndarray):
                 offset = float(offset.flat[0])
-            valid = (raw != fill) & np.isfinite(raw) & (raw >= 0)
+            valid = (raw != fill) & np.isfinite(raw) & (raw >= 0) & (raw < 60000.0)
             arr = np.where(valid, raw * scale + offset, 0.0).astype(np.float32)
-        self._tile_array_cache[key] = arr
-        return arr
+        self._tile_array_cache[key] = (arr, valid)
+        return arr, valid
 
-    def read_mercator(
+    def has_lit_pixels(
+        self,
+        bounds_3857: tuple[float, float, float, float],
+        min_radiance_nw: float = 0.8,
+    ) -> bool:
+        """Exact native-grid maximum check (no lossy coarse cubic downsampling!)."""
+        minx, miny, maxx, maxy = bounds_3857
+        west, south = mercator_to_lonlat(minx, miny)
+        east, north = mercator_to_lonlat(maxx, maxy)
+        h0 = max(0, min(35, int(math.floor((west + 180.0) / 10.0))))
+        h1 = max(0, min(35, int(math.floor((east - 1e-9 + 180.0) / 10.0))))
+        v0 = max(0, min(17, int(math.floor((90.0 - north) / 10.0))))
+        v1 = max(0, min(17, int(math.floor((90.0 - (south + 1e-9)) / 10.0))))
+        for v in range(v0, v1 + 1):
+            for h in range(h0, h1 + 1):
+                loaded = self._load_hv_tile(h, v)
+                if loaded is None:
+                    continue
+                arr, valid = loaded
+                tw, ts, te, tn = self._hv_bounds(h, v)
+                nrows, ncols = arr.shape
+                c0 = max(0, min(ncols - 1, int(math.floor((west - tw) / 10.0 * ncols))))
+                c1 = max(0, min(ncols, int(math.ceil((east - tw) / 10.0 * ncols))))
+                r0 = max(0, min(nrows - 1, int(math.floor((tn - north) / 10.0 * nrows))))
+                r1 = max(0, min(nrows, int(math.ceil((tn - south) / 10.0 * nrows))))
+                if r1 > r0 and c1 > c0:
+                    sub = arr[r0:r1, c0:c1]
+                    sub_v = valid[r0:r1, c0:c1]
+                    if np.any(sub_v) and float(sub[sub_v].max()) >= min_radiance_nw:
+                        return True
+        return False
+
+    def read_raw_radiance_mercator(
         self,
         bounds_3857: tuple[float, float, float, float],
         width: int,
         height: int,
-    ) -> np.ndarray:
+    ) -> tuple[np.ndarray, np.ndarray]:
         minx, miny, maxx, maxy = bounds_3857
         west, south = mercator_to_lonlat(minx, miny)
         east, north = mercator_to_lonlat(maxx, maxy)
@@ -343,13 +428,15 @@ class Vnp46a4Provider(ViirsProvider):
         v1 = max(0, min(17, int(math.floor((90.0 - (south + 1e-9)) / 10.0))))
 
         dst = np.zeros((height, width), dtype=np.float32)
+        dst_valid = np.zeros((height, width), dtype=bool)
         dst_transform = from_bounds(minx, miny, maxx, maxy, width, height)
 
         for v in range(v0, v1 + 1):
             for h in range(h0, h1 + 1):
-                arr = self._load_hv_tile(h, v)
-                if arr is None:
+                loaded = self._load_hv_tile(h, v)
+                if loaded is None:
                     continue
+                arr, valid = loaded
                 tw, ts, te, tn = self._hv_bounds(h, v)
                 src_transform = Affine(
                     (te - tw) / arr.shape[1], 0.0, tw, 0.0, -(tn - ts) / arr.shape[0], tn
@@ -362,9 +449,31 @@ class Vnp46a4Provider(ViirsProvider):
                     src_crs=CRS.from_epsg(4326),
                     dst_transform=dst_transform,
                     dst_crs=CRS.from_epsg(3857),
-                    resampling=Resampling.cubic,
+                    resampling=Resampling.bilinear,
                     dst_nodata=0.0,
                 )
-                dst = np.maximum(dst, tmp)
+                tmp_v = np.zeros((height, width), dtype=np.uint8)
+                reproject(
+                    source=valid.astype(np.uint8),
+                    destination=tmp_v,
+                    src_transform=src_transform,
+                    src_crs=CRS.from_epsg(4326),
+                    dst_transform=dst_transform,
+                    dst_crs=CRS.from_epsg(3857),
+                    resampling=Resampling.nearest,
+                    dst_nodata=0,
+                )
+                m = tmp_v > 0
+                dst = np.where(m, np.maximum(dst, np.maximum(tmp, 0.0)), dst)
+                dst_valid |= m
 
-        return tonemap_radiance(dst, self.noise_floor, self.log_knee, self.saturation_cap)
+        return dst, dst_valid
+
+    def read_mercator(
+        self,
+        bounds_3857: tuple[float, float, float, float],
+        width: int,
+        height: int,
+    ) -> np.ndarray:
+        rad, _ = self.read_raw_radiance_mercator(bounds_3857, width, height)
+        return tonemap_radiance(rad, self.noise_floor, self.log_knee, self.saturation_cap)

@@ -17,6 +17,7 @@ from .archive import (
     TILE_SIZE,
     TileStageDB,
     decode_tile_rgba,
+    encode_tile_png,
     encode_tile_webp,
     inspect_pmtiles,
     read_pmtiles_tile,
@@ -74,9 +75,9 @@ def process_emitters_block(
     overture_fetcher: OvertureFetcher,
     exposure: float,
     webp_quality: int,
-    margin_px: int = 56,
+    margin_px: int = 96,
 ) -> list[tuple[int, int, int, bytes]]:
-    """Render a seamless block of tiles using discrete HDR point-emitter synthesis."""
+    """Render a seamless block of tiles using radiance-conserving discrete point emitters."""
     cols = x1 - x0 + 1
     rows = y1 - y0 + 1
     core_w = cols * TILE_SIZE
@@ -91,9 +92,9 @@ def process_emitters_block(
     full_w = core_w + 2 * margin_px
     full_h = core_h + 2 * margin_px
 
-    # 1. Sample VIIRS first so completely unlit ocean/wilderness skips Overture entirely
-    viirs = viirs_provider.read_mercator(padded_bounds, full_w, full_h)
-    if float(viirs.max()) < 0.02:
+    # 1. Sample raw linear VIIRS radiance (nW/cm^2/sr) first so unlit ocean/wilderness skips Overture
+    rad_nw, valid_mask = viirs_provider.read_raw_radiance_mercator(padded_bounds, full_w, full_h)
+    if float(rad_nw.max()) < 0.8:
         return []
 
     # 2. Fetch/reuse Overture buildings, places, roads & industrial/port landuse for padded bbox
@@ -101,17 +102,19 @@ def process_emitters_block(
     pe, pn = mercator_to_lonlat(padded_bounds[2], padded_bounds[3])
     ov = overture_fetcher.fetch_bbox((pw, ps, pe, pn))
 
-    # 3. Render linear HDR discrete emitters -> 3-scale optical PSF -> filmic RGBA
+    # 3. Render radiance-conserving linear HDR discrete emitters -> PSF -> straight RGBA
     rgba_full = render_point_emitters(
         bounds_3857=padded_bounds,
         width=full_w,
         height=full_h,
-        viirs=viirs,
+        viirs=None,
         buildings_parquet=ov.buildings,
         places_parquet=ov.places,
         roads_parquet=ov.roads,
         landuse_parquet=ov.landuse,
         exposure=exposure,
+        radiance_nw=rad_nw,
+        valid_mask=valid_mask,
     )
     rgba = rgba_full[margin_px : margin_px + core_h, margin_px : margin_px + core_w]
 
@@ -124,9 +127,10 @@ def process_emitters_block(
                 row * TILE_SIZE : (row + 1) * TILE_SIZE,
                 col * TILE_SIZE : (col + 1) * TILE_SIZE,
             ]
-            if int(patch[..., 3].max()) < 3:
+            if int(patch[..., 3].max()) < 2:
                 continue
-            out_tiles.append((z, tx, ty, encode_tile_webp(patch, quality=webp_quality)))
+            # Stage lossless PNG so overviews downsample cleanly before single-pass WebP export
+            out_tiles.append((z, tx, ty, encode_tile_png(patch)))
     return out_tiles
 
 
@@ -328,12 +332,11 @@ def cmd_build(args: argparse.Namespace) -> int:
                 c_maxy = max(tile_bounds_mercator(max_zoom, b[0], b[2])[3] for b in c_blocks)
                 c_maxx = max(tile_bounds_mercator(max_zoom, b[1], b[3])[2] for b in c_blocks)
                 c_miny = min(tile_bounds_mercator(max_zoom, b[1], b[3])[1] for b in c_blocks)
-                # Pad ~4 km (~64px at z12) so block margin_px stays strictly inside chunk cache
-                pad_m = 4500.0
+                # Pad ~6.5 km (~96px at z12 at mid/high lat) so block margin_px stays strictly inside chunk cache
+                pad_m = 6500.0
                 c_bounds_3857 = (c_minx - pad_m, c_miny - pad_m, c_maxx + pad_m, c_maxy + pad_m)
-                # Fast coarse VIIRS check skips completely dark ocean/desert chunks before S3!
-                v_coarse = viirs_provider.read_mercator(c_bounds_3857, 128, 128)
-                if float(v_coarse.max()) < 0.02:
+                # Exact native-grid VIIRS check skips dark ocean/desert chunks without missing flares!
+                if not viirs_provider.has_lit_pixels(c_bounds_3857):
                     for bx0, bx1, by0, by1 in c_blocks:
                         db.mark_block_done(f"{max_zoom}/{bx0}-{bx1}/{by0}-{by1}")
                     done_blocks += len(c_blocks)
@@ -521,7 +524,9 @@ def cmd_build(args: argparse.Namespace) -> int:
             "mode": args.mode,
             "zoom_counts": {str(k): v for k, v in sorted(zoom_counts.items())},
         }
-        summary = db.export_pmtiles(output_path, bbox, min_zoom, max_zoom, metadata)
+        summary = db.export_pmtiles(
+            output_path, bbox, min_zoom, max_zoom, metadata, webp_quality=args.webp_quality
+        )
         elapsed = time.time() - t0
         print(
             f"[nightlights-hd] Wrote {output_path} ({summary['bytes'] / 1024 / 1024:.2f} MB, "
