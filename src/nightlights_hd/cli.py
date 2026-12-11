@@ -374,6 +374,15 @@ def cmd_build(args: argparse.Namespace) -> int:
                                     f"  block {done_blocks}/{total_pending} ({block_id}): "
                                     f"+{len(tiles)} lit tiles (total z{max_zoom}={written}, resumed={resumed})"
                                 )
+                if getattr(args, "cleanup_chunk_cache", False):
+                    for p in (
+                        chunk_ov.buildings,
+                        chunk_ov.places,
+                        chunk_ov.roads,
+                        chunk_ov.landuse,
+                    ):
+                        if p.exists():
+                            p.unlink()
                 else:
                     ov_local = OvertureFetcher(
                         release=args.overture_release,
@@ -631,6 +640,11 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         default=2.0,
         help="Geographic chunk size in degrees for batching Overture S3 queries (0 = per block).",
+    )
+    p_build.add_argument(
+        "--cleanup-chunk-cache",
+        action="store_true",
+        help="Delete each regional Overture chunk parquet after its blocks are staged (keeps disk bounded on CONUS/global builds).",
     )
     p_build.add_argument(
         "--roads",
