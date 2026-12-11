@@ -280,3 +280,23 @@ def test_infrastructure_lights_apron_and_gates_but_gates_rural_parking(tmp_path:
     assert int(rgba[:, :60, 3].max()) == 0
     assert int(rgba[:, 130:, 3].max()) > 200
 
+
+def test_neighborhood_field_is_organic_and_aperiodic() -> None:
+    """Ensure district lamp-color field has no periodic sine-wave crosshatch spikes."""
+    from nightlights_hd.point_emitters import _neighborhood_field
+
+    xs = np.linspace(-5_200_000.0, -5_140_000.0, 128)
+    ys = np.linspace(-2_720_000.0, -2_660_000.0, 128)
+    xx, yy = np.meshgrid(xs, ys)
+    f = _neighborhood_field(xx.ravel(), yy.ravel(), scale_m=4600.0).reshape(128, 128)
+    # Must span a healthy organic range without saturating or forming a periodic lattice
+    assert f.std() > 0.25
+    spec = np.abs(np.fft.rfft2(f - f.mean())) ** 2
+    ky = np.fft.fftfreq(128)[:, None] * 128
+    kx = np.fft.rfftfreq(128)[None, :] * 128
+    kr = np.hypot(kx, ky)
+    # Old sin(x)*cos(y) checkerboard put >25% of total spectral energy in a single mid-frequency bin!
+    mid_peak_frac = float(spec[kr >= 4.0].max() / (spec.sum() + 1e-9))
+    assert mid_peak_frac < 0.08
+
+

@@ -120,13 +120,50 @@ def _hash01(xs: np.ndarray, ys: np.ndarray, salt: float = 1.0) -> np.ndarray:
     return (v - np.floor(v)).astype(np.float32)
 
 
+def _cell_hash(ix: np.ndarray, iy: np.ndarray, seed: int) -> np.ndarray:
+    """Fast integer 2D lattice hash returning deterministic [-1, 1] float32 values."""
+    with np.errstate(over="ignore"):
+        h = (
+            ix.astype(np.uint64) * np.uint64(0x9E3779B185EBCA87)
+            ^ iy.astype(np.uint64) * np.uint64(0xC2B2AE3D27D4EB4F)
+            ^ np.uint64((seed * 0x165667B19E3779F9) & 0xFFFFFFFFFFFFFFFF)
+        )
+        h ^= h >> np.uint64(33)
+        h *= np.uint64(0xFF51AFD7ED558CCD)
+        h ^= h >> np.uint64(33)
+        h *= np.uint64(0xC4CEB9FE1A85EC53)
+        h ^= h >> np.uint64(33)
+    return ((h & np.uint64(0xFFFFFF)).astype(np.float32) / 8388608.0) - 1.0
+
+
+def _value_noise_2d(mx: np.ndarray, my: np.ndarray, cell_m: float, seed: int) -> np.ndarray:
+    """World-anchored quintic-interpolated 2D value noise in [-1, 1]."""
+    gx = mx / cell_m
+    gy = my / cell_m
+    ix = np.floor(gx).astype(np.int64)
+    iy = np.floor(gy).astype(np.int64)
+    fx = (gx - ix).astype(np.float32)
+    fy = (gy - iy).astype(np.float32)
+    ux = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0)
+    uy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0)
+    v00 = _cell_hash(ix, iy, seed)
+    v10 = _cell_hash(ix + 1, iy, seed)
+    v01 = _cell_hash(ix, iy + 1, seed)
+    v11 = _cell_hash(ix + 1, iy + 1, seed)
+    vx0 = v00 + ux * (v10 - v00)
+    vx1 = v01 + ux * (v11 - v01)
+    return (vx0 + uy * (vx1 - vx0)).astype(np.float32)
+
+
 def _neighborhood_field(mx: np.ndarray, my: np.ndarray, scale_m: float, phase: float = 0.0) -> np.ndarray:
-    """Smooth world-anchored [-1, 1] spatial field for coherent lamp/corridor districts."""
-    k1 = 2.0 * math.pi / scale_m
-    k2 = 2.0 * math.pi / (scale_m * 0.61)
-    s1 = np.sin(mx * k1 + 0.7 + phase) * np.cos(my * (k1 * 1.13) - 0.4 + phase)
-    s2 = np.sin((mx * 0.82 + my * 0.57) * k2 + 1.9 - phase) * 0.55
-    return np.clip((s1 + s2) / 1.45, -1.0, 1.0).astype(np.float32)
+    """Organic domain-warped world-anchored [-1, 1] fBm field (no periodic crosshatching)."""
+    seed = int(round(phase * 100.0)) + 17
+    wx = mx + _value_noise_2d(mx, my, scale_m * 1.45, seed + 101) * (scale_m * 0.42)
+    wy = my + _value_noise_2d(mx, my, scale_m * 1.45, seed + 203) * (scale_m * 0.42)
+    o0 = _value_noise_2d(wx, wy, scale_m * 1.85, seed + 1) * 0.52
+    o1 = _value_noise_2d(wx, wy, scale_m * 0.82, seed + 2) * 0.34
+    o2 = _value_noise_2d(wx, wy, scale_m * 0.37, seed + 3) * 0.18
+    return np.clip((o0 + o1 + o2) * 1.65, -1.0, 1.0).astype(np.float32)
 
 
 def _select_discrete_lamp_colors(
@@ -300,10 +337,8 @@ def render_point_emitters(
     else:
         road_rows = con.execute(f"SELECT wkb, class FROM read_parquet('{roads_parquet}')").fetchall()
 
-    lamp_mx_list: list[np.ndarray] = []
-    lamp_my_list: list[np.ndarray] = []
-    lamp_fl_list: list[np.ndarray] = []
-    lamp_col_list: list[np.ndarray] = []
+    raw_mx_by_cls: dict[str, list[np.ndarray]] = {}
+    raw_my_by_cls: dict[str, list[np.ndarray]] = {}
     end_mx: list[float] = []
     end_my: list[float] = []
     end_wt: list[float] = []
@@ -320,6 +355,8 @@ def render_point_emitters(
         if gx1 < west or gx0 > east or gy1 < south or gy0 > north:
             continue
         lines = list(geom.geoms) if geom.geom_type == "MultiLineString" else [geom]
+        cls_mx = raw_mx_by_cls.setdefault(rcls, [])
+        cls_my = raw_my_by_cls.setdefault(rcls, [])
         for line in lines:
             coords = np.asarray(line.coords, dtype=np.float64)
             if len(coords) < 2:
@@ -357,71 +394,57 @@ def render_point_emitters(
                 mx = mx + (_hash01(mx, my, 12.0) - 0.5) * lat_jit
                 my = my + (_hash01(mx, my, 13.0) - 0.5) * lat_jit
 
-            # Correlated corridor lighting availability (~550m scale) modulated by local VIIRS:
-            # In genuinely bright urban/Dubai expressway corridors (v_obs >= 20 nW), roads stay
-            # well lit; in dim rural/ring-road corridors (< 12 nW), entire 300-800m stretches can
-            # go dark so roads stop looking like continuous drawn cartography!
-            loc_v = _sample_grid_at_mercator(v_obs, mx, my, bounds_3857)
-            corr = _neighborhood_field(mx, my, scale_m=620.0, phase=4.3)
-            if rcls in ("motorway", "trunk", "primary"):
-                # Require higher VIIRS or favorable correlated stretch to keep rural highways lit
-                avail = np.clip((loc_v - 2.0) / 22.0, 0.0, 1.0)
-                lit_prob = np.clip(0.18 + 0.80 * avail + 0.32 * corr, 0.05, 0.96)
-                corridor_on = (corr > (0.55 - 1.15 * avail)) | (loc_v > 24.0)
-            elif rcls == "secondary":
-                avail = np.clip((loc_v - 1.5) / 16.0, 0.0, 1.0)
-                lit_prob = np.clip(0.20 + 0.74 * avail + 0.25 * corr, 0.05, 0.94)
-                corridor_on = (corr > (0.35 - 1.05 * avail)) | (loc_v > 18.0)
-            else:
-                avail = np.clip((loc_v - 0.5) / 10.0, 0.0, 1.0)
-                lit_prob = np.clip(0.28 + 0.52 * avail + 0.20 * corr, 0.08, 0.84)
-                corridor_on = loc_v > 0.6
+            cls_mx.append(mx)
+            cls_my.append(my)
 
-            h1 = _hash01(mx, my, 1.0)
-            h2 = _hash01(mx, my, 2.0)
-            # Keep residential streets densely textured while letting outer ring
-            # motorways/trunks (e.g. Rome GRA, rural freeways) stay subtle unless
-            # backed by genuinely bright urban corridor radiance.
-            if rcls in ("residential", "unclassified", "tertiary"):
-                duty = 0.78
-            elif rcls in ("motorway", "trunk"):
-                duty = 0.66 + 0.18 * np.clip((loc_v - 18.0) / 28.0, 0.0, 1.0)
-            else:
-                duty = 0.80
-            keep = corridor_on & (h1 < lit_prob * duty)
-            if not np.any(keep):
-                continue
-            mx, my, h2 = mx[keep], my[keep], h2[keep]
-            # Smoothly taper dim rural/outer-ring highway flux so lone expressways
-            # don't dominate over dense urban neighborhoods.
-            loc_v_k = loc_v[keep]
-            if rcls in ("motorway", "trunk"):
-                rural_damp = np.clip((loc_v_k - 3.0) / 22.0, 0.12, 1.0) * (
-                    1.0 + 0.35 * np.clip((loc_v_k - 24.0) / 30.0, 0.0, 1.0)
-                )
-            elif rcls == "primary":
-                rural_damp = np.clip(loc_v_k / 14.0, 0.22, 1.0)
-            else:
-                rural_damp = 1.0
-            jitter = 0.24 + 1.50 * h2**2
-            fl = (base_flux * jitter * rural_damp * area_scale).astype(np.float32)
-            district = _sample_grid_at_mercator(urban, mx, my, bounds_3857)
-            col = _select_discrete_lamp_colors(mx, my, rcls, district)
+    # Vectorized per-road-class corridor availability & lamp-family selection (7 calls instead of 150k!)
+    for rcls, mx_parts in raw_mx_by_cls.items():
+        if not mx_parts:
+            continue
+        _, base_flux = ROAD_LAMP_SPEC[rcls]
+        mx = np.concatenate(mx_parts)
+        my = np.concatenate(raw_my_by_cls[rcls])
 
-            lamp_mx_list.append(mx)
-            lamp_my_list.append(my)
-            lamp_fl_list.append(fl)
-            lamp_col_list.append(col)
+        loc_v = _sample_grid_at_mercator(v_obs, mx, my, bounds_3857)
+        corr = _neighborhood_field(mx, my, scale_m=620.0, phase=4.3)
+        if rcls in ("motorway", "trunk", "primary"):
+            avail = np.clip((loc_v - 2.0) / 22.0, 0.0, 1.0)
+            lit_prob = np.clip(0.18 + 0.80 * avail + 0.32 * corr, 0.05, 0.96)
+            corridor_on = (corr > (0.55 - 1.15 * avail)) | (loc_v > 24.0)
+        elif rcls == "secondary":
+            avail = np.clip((loc_v - 1.5) / 16.0, 0.0, 1.0)
+            lit_prob = np.clip(0.20 + 0.74 * avail + 0.25 * corr, 0.05, 0.94)
+            corridor_on = (corr > (0.35 - 1.05 * avail)) | (loc_v > 18.0)
+        else:
+            avail = np.clip((loc_v - 0.5) / 10.0, 0.0, 1.0)
+            lit_prob = np.clip(0.28 + 0.52 * avail + 0.20 * corr, 0.08, 0.84)
+            corridor_on = loc_v > 0.6
 
-    if lamp_mx_list:
-        _splat_points(
-            hdr_prior,
-            np.concatenate(lamp_mx_list),
-            np.concatenate(lamp_my_list),
-            np.concatenate(lamp_fl_list),
-            np.concatenate(lamp_col_list),
-            bounds_3857,
-        )
+        h1 = _hash01(mx, my, 1.0)
+        h2 = _hash01(mx, my, 2.0)
+        if rcls in ("residential", "unclassified", "tertiary"):
+            duty = 0.78
+        elif rcls in ("motorway", "trunk"):
+            duty = 0.66 + 0.18 * np.clip((loc_v - 18.0) / 28.0, 0.0, 1.0)
+        else:
+            duty = 0.80
+        keep = corridor_on & (h1 < lit_prob * duty)
+        if not np.any(keep):
+            continue
+        mx, my, h2, loc_v_k = mx[keep], my[keep], h2[keep], loc_v[keep]
+        if rcls in ("motorway", "trunk"):
+            rural_damp = np.clip((loc_v_k - 3.0) / 22.0, 0.12, 1.0) * (
+                1.0 + 0.35 * np.clip((loc_v_k - 24.0) / 30.0, 0.0, 1.0)
+            )
+        elif rcls == "primary":
+            rural_damp = np.clip(loc_v_k / 14.0, 0.22, 1.0)
+        else:
+            rural_damp = 1.0
+        jitter = 0.24 + 1.50 * h2**2
+        fl = (base_flux * jitter * rural_damp * area_scale).astype(np.float32)
+        district = _sample_grid_at_mercator(urban, mx, my, bounds_3857)
+        col = _select_discrete_lamp_colors(mx, my, rcls, district)
+        _splat_points(hdr_prior, mx, my, fl, col, bounds_3857)
 
     # ------------------------------------------------------------------
     # 1b. Deterministic Road Intersections (top-2 incident road weights!)
