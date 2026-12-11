@@ -37,6 +37,11 @@ Verified across desert basins, oilfields, steep snow-covered Alpine valleys, and
 
 *Astronaut reference imagery courtesy of Earth Science and Remote Sensing Unit, NASA Johnson Space Center (`ISS073`, Public Domain).*
 
+### Known limitations
+
+- **Synthetic lamp color temperature:** NASA Black Marble (`VNP46A4`) is a single panchromatic band (`500–900 nm`) with no RGB channels. Lamp hues (warm sodium vs. neutral/cool LED) are synthesized from road/building classes and a spatial LED-conversion field rather than measured spectrally—so cities with strongly distinctive lighting chemistry (e.g., cool-white fluorescent villages in Egypt's Nile Delta or sodium-orange highways in Belgium) will match real spatial geometry and radiance falloff closely, but not exact regional color temperature.
+- **Unmapped or untagged infrastructure:** Regions where Overture/Open Buildings footprints lack commercial subtypes or POI tags rely on a heavy-tailed pinpoint sparkle for dense villages and local-prominence VIIRS peak detection for isolated unmapped sources (such as gas flares or remote mines).
+
 ## Quick Start
 
 Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/).
