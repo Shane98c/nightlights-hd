@@ -2,6 +2,8 @@
 
 Reproducible pipeline for generating **photorealistic, high-resolution (`z0–z12`, ~30 m) global nighttime lights** as a single **PMTiles v3** WebP archive suitable for MapLibre, Mapbox, QGIS, and public distribution on [Source Cooperative](https://source.coop/).
 
+![nightlights-hd hero comparison: 500 m Black Marble to ~30 m photorealistic nighttime lights vs. NASA ISS-73](docs/figures/01-hero-las-vegas-vs-iss.png)
+
 ## Methodology
 
 Standard global nighttime lights from NASA/NOAA **VIIRS Day/Night Band** (`VNP46A4` Black Marble) have a native resolution of ~500 m (`~z8`), which blurs across coastlines, bays, airports, and parks at flight altitude. Simple land-cover polygon masking looks like painted rectangles rather than real light sources.
@@ -18,6 +20,22 @@ Standard global nighttime lights from NASA/NOAA **VIIRS Day/Night Band** (`VNP46
 4. **Regional Overture chunking (`--overture-chunk-deg`):** Pending lit tile blocks are batched into geographic chunks (default `2°×2°`), skipping dark ocean/wilderness chunks before touching S3 and writing `xmin/ymin/xmax/ymax` columns for fast local DuckDB predicate pushdown across parallel worker processes.
 
 An alternative `--mode dasymetric` (pure `VNP46A4` × ESA WorldCover 10 m, **CC-BY-4.0**) is also included for workflows that require avoiding ODbL road/building features.
+
+## Calibration & Stress Testing
+
+### Iterative calibration against real imagery
+
+Each rendering change was benchmarked directly against real NASA ISS-73 astronaut photography and 10,000–38,000 ft airplane window photos—removing VIIRS spillover onto mountain walls, tightening the PSF to keep residential yards and golf courses dark, introducing realistic LED vs. sodium neighborhood variation, and switching from 8-bit clipped GIBS tiles to `float32` annual `VNP46A4` radiance (`64 → 350+ nW/cm²/sr`):
+
+![Iterative calibration progression across four passes](docs/figures/02-calibration-progression.png)
+
+### Global stress tests
+
+Verified across desert basins, oilfields, steep snow-covered Alpine valleys, and dense non-US agricultural deltas (zero block seams across padded `z12` WebP PMTiles):
+
+![Global stress tests across Las Vegas, Permian Basin, Innsbruck, and the Nile Delta](docs/figures/03-global-stress-tests.png)
+
+*Astronaut reference imagery courtesy of Earth Science and Remote Sensing Unit, NASA Johnson Space Center (`ISS073`, Public Domain).*
 
 ## Quick Start
 
