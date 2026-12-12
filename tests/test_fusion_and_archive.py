@@ -757,3 +757,83 @@ def test_viewer_html_embeds_bounds_and_comparison_layers() -> None:
     assert "SF Bay" in html_text
     assert "Tokyo" not in html_text
     assert "VIIRS_NOAA21_GapFilled_BRDF_Corrected_DayNightBand_Radiance" in html_text
+
+
+def test_overture_fetcher_thread_local_connections_and_parallel_prefetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    # 1. Thread-local DuckDB connections are isolated per thread and resource-capped.
+    fetcher = OvertureFetcher(cache_dir=tmp_path, duckdb_memory_limit="2GB", duckdb_threads=2)
+    try:
+        def _inspect(_: int) -> tuple[int, int, str]:
+            con = fetcher._connect()
+            threads = int(con.execute("SELECT current_setting('threads')").fetchone()[0])
+            mem = str(con.execute("SELECT current_setting('memory_limit')").fetchone()[0])
+            return id(con), threads, mem
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_inspect, 1)
+            f2 = pool.submit(_inspect, 2)
+            r1, r2 = f1.result(), f2.result()
+        assert r1[1] == 2 and r2[1] == 2
+        assert "GiB" in r1[2] or "GB" in r1[2]
+    finally:
+        fetcher.close()
+        assert fetcher._conns == []
+
+    # 2. Multi-threaded prefetch overlaps two S3 chunk fetches concurrently and cleans up cache.
+    vp = Mock()
+    vp.attribution.return_value = "test VIIRS"
+    vp.has_lit_pixels.return_value = True
+    monkeypatch.setattr(cli, "build_viirs_provider", lambda *args: vp)
+
+    barrier = threading.Barrier(2, timeout=5.0)
+    created_files: list[Path] = []
+    lock = threading.Lock()
+
+    def _fake_fetch(self_ov, bbox):
+        barrier.wait()  # Fails with BrokenBarrierError unless >=2 chunks fetch concurrently!
+        stem = tmp_path / f"chunk_{bbox[0]:.2f}_{bbox[1]:.2f}"
+        paths = [
+            Path(f"{stem}_buildings.parquet"),
+            Path(f"{stem}_places.parquet"),
+            Path(f"{stem}_roads_v2.parquet"),
+            Path(f"{stem}_landuse.parquet"),
+            Path(f"{stem}_infrastructure.parquet"),
+        ]
+        for p in paths:
+            p.write_bytes(b"ok")
+        with lock:
+            created_files.extend(paths)
+        return SimpleNamespace(
+            buildings=paths[0],
+            places=paths[1],
+            roads=paths[2],
+            landuse=paths[3],
+            infrastructure=paths[4],
+        )
+
+    monkeypatch.setattr(OvertureFetcher, "fetch_bbox", _fake_fetch)
+    tile = encode_tile_png(np.full((256, 256, 4), 255, dtype=np.uint8))
+    monkeypatch.setattr(
+        cli, "process_emitters_block", lambda **kw: [(kw["z"], kw["x0"], kw["y0"], tile)]
+    )
+
+    args = [
+        "build",
+        "--bbox=0.05,0.05,1.95,0.15",
+        "--overture-chunk-deg", "1.0",
+        "--prefetch-chunks", "2",
+        "--cleanup-chunk-cache",
+        "--block-tiles", "1",
+        "--min-zoom", "12",
+        "--max-zoom", "12",
+        "--cache-dir", str(tmp_path),
+        "-o", str(tmp_path / "prefetch.pmtiles"),
+    ]
+    assert cli.main(args) == 0
+    assert len(created_files) == 10
+    assert all(not p.exists() for p in created_files)

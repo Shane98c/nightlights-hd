@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import random
+import threading
 import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
 import duckdb
+
+_EXTENSION_LOCK = threading.Lock()
+_EXTENSIONS_INSTALLED = False
 
 DEFAULT_OVERTURE_RELEASE = "2026-11-18.0"
 
@@ -73,25 +77,55 @@ class OvertureFetcher:
         release: str = DEFAULT_OVERTURE_RELEASE,
         cache_dir: Path | None = None,
         prebuilt_prefix: Path | None = None,
+        duckdb_memory_limit: str = "3GB",
+        duckdb_threads: int = 2,
     ) -> None:
         self.release = release
         self.cache_dir = (cache_dir or Path("cache")) / "overture" / release
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.prebuilt_prefix = prebuilt_prefix
-        self._con: duckdb.DuckDBPyConnection | None = None
+        self.duckdb_memory_limit = duckdb_memory_limit
+        self.duckdb_threads = max(1, int(duckdb_threads))
+        self._local = threading.local()
+        self._conns_lock = threading.Lock()
+        self._conns: list[duckdb.DuckDBPyConnection] = []
 
     def attribution(self) -> str:
         return f"Overture Maps ({self.release}, ODbL / OSM contributors)"
 
     def _connect(self) -> duckdb.DuckDBPyConnection:
-        if self._con is None:
+        con: duckdb.DuckDBPyConnection | None = getattr(self._local, "con", None)
+        if con is None:
+            global _EXTENSIONS_INSTALLED
             con = duckdb.connect()
-            con.execute("INSTALL spatial; LOAD spatial;")
-            con.execute("INSTALL httpfs; LOAD httpfs;")
+            con.execute(f"SET memory_limit = '{self.duckdb_memory_limit}';")
+            con.execute(f"SET threads = {self.duckdb_threads};")
+            con.execute("SET preserve_insertion_order = false;")
+            with _EXTENSION_LOCK:
+                if not _EXTENSIONS_INSTALLED:
+                    con.execute("INSTALL spatial;")
+                    con.execute("INSTALL httpfs;")
+                    _EXTENSIONS_INSTALLED = True
+            con.execute("LOAD spatial;")
+            con.execute("LOAD httpfs;")
             con.execute("SET s3_region='us-west-2';")
             con.execute("SET geometry_always_xy = true;")
-            self._con = con
-        return self._con
+            self._local.con = con
+            with self._conns_lock:
+                self._conns.append(con)
+        return con
+
+    def close(self) -> None:
+        """Close all thread-local DuckDB connections opened by this fetcher."""
+        with self._conns_lock:
+            conns = list(self._conns)
+            self._conns.clear()
+        for con in conns:
+            try:
+                con.close()
+            except Exception:
+                pass
+        self._local = threading.local()
 
     def fetch_bbox(self, bbox: tuple[float, float, float, float]) -> OvertureBlockCache:
         """Ensure buildings, places, roads, and landuse parquets exist for bbox=(W,S,E,N)."""

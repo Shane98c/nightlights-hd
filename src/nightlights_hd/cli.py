@@ -9,6 +9,7 @@ import math
 import os
 import sys
 import time
+from collections import deque
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from functools import lru_cache
 from pathlib import Path
@@ -426,21 +427,25 @@ def cmd_build(args: argparse.Namespace) -> int:
 
             use_pool = args.workers > 1
             render_pool = ProcessPoolExecutor(max_workers=args.workers) if use_pool else None
+            prefetch_n = max(1, min(int(getattr(args, "prefetch_chunks", 2)), max(1, len(lit_chunks))))
+            prefetch_queue: deque[Future] = deque()
             try:
-                with ThreadPoolExecutor(max_workers=1) as prefetch_pool:
-                    next_fut: Future | None = (
-                        prefetch_pool.submit(_fetch_chunk, lit_chunks[0][0])
-                        if lit_chunks
-                        else None
-                    )
+                with ThreadPoolExecutor(max_workers=prefetch_n) as prefetch_pool:
+                    next_submit = 0
+                    while next_submit < min(prefetch_n, len(lit_chunks)):
+                        prefetch_queue.append(
+                            prefetch_pool.submit(_fetch_chunk, lit_chunks[next_submit][0])
+                        )
+                        next_submit += 1
+
                     for c_idx, (c_bbox, c_blocks) in enumerate(lit_chunks, 1):
-                        assert next_fut is not None
-                        ov_cache, fetch_s = next_fut.result()
-                        # Immediately start prefetching chunk N+1 from S3 while workers render chunk N!
-                        if c_idx < len(lit_chunks):
-                            next_fut = prefetch_pool.submit(_fetch_chunk, lit_chunks[c_idx][0])
-                        else:
-                            next_fut = None
+                        ov_cache, fetch_s = prefetch_queue.popleft().result()
+                        # Keep up to prefetch_n S3 chunk fetches in flight while workers render!
+                        if next_submit < len(lit_chunks):
+                            prefetch_queue.append(
+                                prefetch_pool.submit(_fetch_chunk, lit_chunks[next_submit][0])
+                            )
+                            next_submit += 1
 
                         prefix_str = str(ov_cache.buildings).removesuffix("_buildings.parquet")
                         cw, cs, ce, cn = c_bbox
@@ -508,6 +513,9 @@ def cmd_build(args: argparse.Namespace) -> int:
                                 if p is not None and p.exists():
                                     p.unlink()
             finally:
+                for fut in prefetch_queue:
+                    fut.cancel()
+                ov_master.close()
                 if render_pool is not None:
                     render_pool.shutdown(wait=True)
         elif args.workers > 1 and len(pending_blocks) > 1:
@@ -757,6 +765,12 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         default=2.0,
         help="Geographic chunk size in degrees for batching Overture S3 queries (0 = per block).",
+    )
+    p_build.add_argument(
+        "--prefetch-chunks",
+        type=int,
+        default=2,
+        help="Number of regional Overture S3 chunks to prefetch concurrently in background threads (default: 2).",
     )
     p_build.add_argument(
         "--cleanup-chunk-cache",
