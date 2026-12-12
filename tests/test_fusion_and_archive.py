@@ -753,7 +753,7 @@ def test_viewer_html_embeds_bounds_and_comparison_layers() -> None:
         "max_zoom": 12,
     }
     iss_overlays = _load_iss_overlays(_default_iss_dir(), (-124.6, 32.4, -114.0, 42.1))
-    assert {item["id"] for item in iss_overlays} == {"las_vegas", "sf_bay"}
+    assert {item["id"] for item in iss_overlays} == {"las_vegas", "los_angeles", "sf_bay"}
 
     html_text = _build_viewer_html(
         "california-vnp2025-z12.pmtiles", header, "2026-12-10", iss_overlays
