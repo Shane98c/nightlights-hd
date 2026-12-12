@@ -759,7 +759,7 @@ def test_viewer_html_embeds_bounds_and_comparison_layers() -> None:
         "california-vnp2025-z12.pmtiles", header, "2026-12-10", iss_overlays
     ).decode()
     assert "california-vnp2025-z12.pmtiles" in html_text
-    assert "LA Basin" in html_text
+    assert "Las Vegas" in html_text
     assert "Tokyo" not in html_text
     assert "ISS034-E-31419" in html_text
     assert "VIIRS_NOAA21_GapFilled_BRDF_Corrected_DayNightBand_Radiance" in html_text
