@@ -7,7 +7,7 @@ import json
 import math
 import sys
 import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
@@ -39,6 +39,7 @@ from .viirs import (
     GibsNoaa21Provider,
     ViirsProvider,
     Vnp46a4Provider,
+    viirs_noise_floor_nw,
 )
 from .worldcover import WorldCoverProvider
 
@@ -93,13 +94,13 @@ def process_emitters_block(
     full_h = core_h + 2 * margin_px
 
     # 1. Sample raw linear VIIRS radiance (nW/cm^2/sr) first so unlit ocean/wilderness skips Overture
+    pw, ps = mercator_to_lonlat(padded_bounds[0], padded_bounds[1])
+    pe, pn = mercator_to_lonlat(padded_bounds[2], padded_bounds[3])
     rad_nw, valid_mask = viirs_provider.read_raw_radiance_mercator(padded_bounds, full_w, full_h)
-    if float(rad_nw.max()) < 0.8:
+    if float(rad_nw.max()) < viirs_noise_floor_nw(0.5 * (ps + pn)) + 0.30:
         return []
 
     # 2. Fetch/reuse Overture buildings, places, roads & industrial/port landuse for padded bbox
-    pw, ps = mercator_to_lonlat(padded_bounds[0], padded_bounds[1])
-    pe, pn = mercator_to_lonlat(padded_bounds[2], padded_bounds[3])
     ov = overture_fetcher.fetch_bbox((pw, ps, pe, pn))
 
     # 3. Render radiance-conserving linear HDR discrete emitters -> PSF -> straight RGBA
@@ -326,93 +327,127 @@ def cmd_build(args: argparse.Namespace) -> int:
             serial_args = {k: v for k, v in vars(args).items() if k != "func"}
             done_blocks = 0
             total_pending = len(pending_blocks)
+            pad_m = 6500.0
 
-            for c_idx, (_ck, c_blocks) in enumerate(sorted(chunk_groups.items()), 1):
-                # Compute tight padded WGS84 union bbox for this chunk's tile blocks
+            # Pre-filter dark ocean/desert/Arctic-tundra chunks via exact native VIIRS grid
+            # so background Overture S3 prefetch only ever touches genuinely lit chunks.
+            lit_chunks: list[tuple[tuple[float, float, float, float], list[tuple[int, int, int, int]]]] = []
+            dark_chunks = 0
+            for _ck, c_blocks in sorted(chunk_groups.items()):
                 c_minx = min(tile_bounds_mercator(max_zoom, b[0], b[2])[0] for b in c_blocks)
                 c_maxy = max(tile_bounds_mercator(max_zoom, b[0], b[2])[3] for b in c_blocks)
                 c_maxx = max(tile_bounds_mercator(max_zoom, b[1], b[3])[2] for b in c_blocks)
                 c_miny = min(tile_bounds_mercator(max_zoom, b[1], b[3])[1] for b in c_blocks)
-                # Pad ~6.5 km (~96px at z12 at mid/high lat) so block margin_px stays strictly inside chunk cache
-                pad_m = 6500.0
                 c_bounds_3857 = (c_minx - pad_m, c_miny - pad_m, c_maxx + pad_m, c_maxy + pad_m)
-                # Exact native-grid VIIRS check skips dark ocean/desert chunks without missing flares!
                 if not viirs_provider.has_lit_pixels(c_bounds_3857):
                     for bx0, bx1, by0, by1 in c_blocks:
                         db.mark_block_done(f"{max_zoom}/{bx0}-{bx1}/{by0}-{by1}")
                     done_blocks += len(c_blocks)
+                    dark_chunks += 1
                     continue
-
                 cw, cs = mercator_to_lonlat(c_bounds_3857[0], c_bounds_3857[1])
                 ce, cn = mercator_to_lonlat(c_bounds_3857[2], c_bounds_3857[3])
-                t_ov = time.time()
-                ov_cache = ov_master.fetch_bbox((cw, cs, ce, cn))
-                prefix_str = str(ov_cache.buildings).removesuffix("_buildings.parquet")
+                lit_chunks.append(((cw, cs, ce, cn), c_blocks))
+
+            if dark_chunks:
                 print(
-                    f"  chunk {c_idx}/{len(chunk_groups)} ({len(c_blocks)} blocks, "
-                    f"bbox={cw:.2f},{cs:.2f},{ce:.2f},{cn:.2f}): Overture ready in {time.time() - t_ov:.1f}s"
+                    f"  VIIRS pre-check: skipped {dark_chunks} dark chunk(s); "
+                    f"{len(lit_chunks)} lit chunk(s) to fetch & render"
                 )
 
-                if args.workers > 1 and len(c_blocks) > 1:
-                    jobs = [
-                        {
-                            "args": serial_args,
-                            "block": (max_zoom, bx0, bx1, by0, by1),
-                            "overture_prefix": prefix_str,
-                        }
-                        for bx0, bx1, by0, by1 in c_blocks
-                    ]
-                    with ProcessPoolExecutor(max_workers=args.workers) as pool:
-                        futures = [pool.submit(_worker_run_block, job) for job in jobs]
-                        for fut in as_completed(futures):
-                            block_id, tiles = fut.result()
-                            db.put_tiles(tiles)
-                            db.mark_block_done(block_id)
-                            written += len(tiles)
-                            done_blocks += 1
-                            if done_blocks == total_pending or done_blocks % 5 == 0:
-                                print(
-                                    f"  block {done_blocks}/{total_pending} ({block_id}): "
-                                    f"+{len(tiles)} lit tiles (total z{max_zoom}={written}, resumed={resumed})"
-                                )
-                if getattr(args, "cleanup_chunk_cache", False):
-                    for p in (
-                        chunk_ov.buildings,
-                        chunk_ov.places,
-                        chunk_ov.roads,
-                        chunk_ov.landuse,
-                        chunk_ov.infrastructure,
-                    ):
-                        if p is not None and p.exists():
-                            p.unlink()
-                else:
-                    ov_local = OvertureFetcher(
-                        release=args.overture_release,
-                        cache_dir=cache_dir,
-                        prebuilt_prefix=Path(prefix_str),
+            def _fetch_chunk(c_bbox: tuple[float, float, float, float]):
+                t_start = time.time()
+                cache = ov_master.fetch_bbox(c_bbox)
+                return cache, time.time() - t_start
+
+            use_pool = args.workers > 1
+            render_pool = ProcessPoolExecutor(max_workers=args.workers) if use_pool else None
+            try:
+                with ThreadPoolExecutor(max_workers=1) as prefetch_pool:
+                    next_fut: Future | None = (
+                        prefetch_pool.submit(_fetch_chunk, lit_chunks[0][0])
+                        if lit_chunks
+                        else None
                     )
-                    for bx0, bx1, by0, by1 in c_blocks:
-                        block_id = f"{max_zoom}/{bx0}-{bx1}/{by0}-{by1}"
-                        tiles = process_emitters_block(
-                            z=max_zoom,
-                            x0=bx0,
-                            x1=bx1,
-                            y0=by0,
-                            y1=by1,
-                            viirs_provider=viirs_provider,
-                            overture_fetcher=ov_local,
-                            exposure=args.exposure,
-                            webp_quality=args.webp_quality,
+                    for c_idx, (c_bbox, c_blocks) in enumerate(lit_chunks, 1):
+                        assert next_fut is not None
+                        ov_cache, fetch_s = next_fut.result()
+                        # Immediately start prefetching chunk N+1 from S3 while workers render chunk N!
+                        if c_idx < len(lit_chunks):
+                            next_fut = prefetch_pool.submit(_fetch_chunk, lit_chunks[c_idx][0])
+                        else:
+                            next_fut = None
+
+                        prefix_str = str(ov_cache.buildings).removesuffix("_buildings.parquet")
+                        cw, cs, ce, cn = c_bbox
+                        print(
+                            f"  chunk {c_idx}/{len(lit_chunks)} ({len(c_blocks)} blocks, "
+                            f"bbox={cw:.2f},{cs:.2f},{ce:.2f},{cn:.2f}): Overture ready in {fetch_s:.1f}s"
                         )
-                        db.put_tiles(tiles)
-                        db.mark_block_done(block_id)
-                        written += len(tiles)
-                        done_blocks += 1
-                        if done_blocks == total_pending or done_blocks % 5 == 0:
-                            print(
-                                f"  block {done_blocks}/{total_pending} ({block_id}): "
-                                f"+{len(tiles)} lit tiles (total z{max_zoom}={written}, resumed={resumed})"
+
+                        if render_pool is not None and len(c_blocks) > 1:
+                            jobs = [
+                                {
+                                    "args": serial_args,
+                                    "block": (max_zoom, bx0, bx1, by0, by1),
+                                    "overture_prefix": prefix_str,
+                                }
+                                for bx0, bx1, by0, by1 in c_blocks
+                            ]
+                            futures = [render_pool.submit(_worker_run_block, job) for job in jobs]
+                            for fut in as_completed(futures):
+                                block_id, tiles = fut.result()
+                                db.put_tiles(tiles)
+                                db.mark_block_done(block_id)
+                                written += len(tiles)
+                                done_blocks += 1
+                                if done_blocks == total_pending or done_blocks % 5 == 0:
+                                    print(
+                                        f"  block {done_blocks}/{total_pending} ({block_id}): "
+                                        f"+{len(tiles)} lit tiles (total z{max_zoom}={written}, resumed={resumed})"
+                                    )
+                        else:
+                            ov_local = OvertureFetcher(
+                                release=args.overture_release,
+                                cache_dir=cache_dir,
+                                prebuilt_prefix=Path(prefix_str),
                             )
+                            for bx0, bx1, by0, by1 in c_blocks:
+                                block_id = f"{max_zoom}/{bx0}-{bx1}/{by0}-{by1}"
+                                tiles = process_emitters_block(
+                                    z=max_zoom,
+                                    x0=bx0,
+                                    x1=bx1,
+                                    y0=by0,
+                                    y1=by1,
+                                    viirs_provider=viirs_provider,
+                                    overture_fetcher=ov_local,
+                                    exposure=args.exposure,
+                                    webp_quality=args.webp_quality,
+                                )
+                                db.put_tiles(tiles)
+                                db.mark_block_done(block_id)
+                                written += len(tiles)
+                                done_blocks += 1
+                                if done_blocks == total_pending or done_blocks % 5 == 0:
+                                    print(
+                                        f"  block {done_blocks}/{total_pending} ({block_id}): "
+                                        f"+{len(tiles)} lit tiles (total z{max_zoom}={written}, resumed={resumed})"
+                                    )
+
+                        if getattr(args, "cleanup_chunk_cache", False):
+                            for p in (
+                                ov_cache.buildings,
+                                ov_cache.places,
+                                ov_cache.roads,
+                                ov_cache.landuse,
+                                ov_cache.infrastructure,
+                            ):
+                                if p is not None and p.exists():
+                                    p.unlink()
+            finally:
+                if render_pool is not None:
+                    render_pool.shutdown(wait=True)
         elif args.workers > 1 and len(pending_blocks) > 1:
             serial_args = {k: v for k, v in vars(args).items() if k != "func"}
             jobs = [

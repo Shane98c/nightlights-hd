@@ -18,7 +18,7 @@ import shapely
 from scipy.ndimage import gaussian_filter, maximum_filter, uniform_filter
 
 from .tiling import ORIGIN_SHIFT
-from .viirs import inverse_tonemap_radiance
+from .viirs import inverse_tonemap_radiance, viirs_noise_floor_nw
 
 
 def _norm_luma(rgb: tuple[float, float, float]) -> np.ndarray:
@@ -302,7 +302,7 @@ def render_point_emitters(
     center_lat = (south + north) / 2.0
     # Subtract sensor noise floor: ~0.50 nW at mid-latitudes, ramping smoothly to ~1.15 nW
     # above 52°N to suppress high-latitude auroral/snow-albedo background haze in VNP46A4.
-    noise_floor = 0.50 + 0.65 * float(np.clip((abs(center_lat) - 52.0) / 14.0, 0.0, 1.0))
+    noise_floor = viirs_noise_floor_nw(center_lat)
     v_obs = np.where(v_valid, np.maximum(rad_nw - noise_floor, 0.0), 0.0).astype(np.float32)
 
     cos_lat = math.cos(math.radians(center_lat))

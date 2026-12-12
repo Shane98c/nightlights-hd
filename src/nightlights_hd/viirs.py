@@ -28,6 +28,15 @@ GIBS_NOAA21_TMPL = (
 CMR_SEARCH_URL = "https://cmr.earthdata.nasa.gov/search/granules.json"
 
 
+def viirs_noise_floor_nw(center_lat: float) -> float:
+    """Latitude-aware VIIRS sensor/aurora noise floor in nW/cm^2/sr.
+
+    ~0.50 nW across mid-latitudes (<=52 deg), ramping smoothly to ~1.15 nW above 66 deg
+    to suppress high-latitude auroral and snow-albedo background haze in VNP46A4.
+    """
+    return 0.50 + 0.65 * float(np.clip((abs(center_lat) - 52.0) / 14.0, 0.0, 1.0))
+
+
 def tonemap_radiance(
     radiance: np.ndarray,
     noise_floor: float = 0.5,
@@ -86,9 +95,14 @@ class ViirsProvider(ABC):
     def has_lit_pixels(
         self,
         bounds_3857: tuple[float, float, float, float],
-        min_radiance_nw: float = 0.8,
+        min_radiance_nw: float | None = None,
     ) -> bool:
         """Fast conservative check for whether any lit VIIRS pixel exists inside bounds_3857."""
+        if min_radiance_nw is None:
+            minx, miny, maxx, maxy = bounds_3857
+            _, south = mercator_to_lonlat(minx, miny)
+            _, north = mercator_to_lonlat(maxx, maxy)
+            min_radiance_nw = viirs_noise_floor_nw(0.5 * (south + north)) + 0.30
         rad, _ = self.read_raw_radiance_mercator(bounds_3857, 256, 256)
         return float(rad.max()) >= min_radiance_nw
 
@@ -383,12 +397,14 @@ class Vnp46a4Provider(ViirsProvider):
     def has_lit_pixels(
         self,
         bounds_3857: tuple[float, float, float, float],
-        min_radiance_nw: float = 0.8,
+        min_radiance_nw: float | None = None,
     ) -> bool:
         """Exact native-grid maximum check (no lossy coarse cubic downsampling!)."""
         minx, miny, maxx, maxy = bounds_3857
         west, south = mercator_to_lonlat(minx, miny)
         east, north = mercator_to_lonlat(maxx, maxy)
+        if min_radiance_nw is None:
+            min_radiance_nw = viirs_noise_floor_nw(0.5 * (south + north)) + 0.30
         h0 = max(0, min(35, int(math.floor((west + 180.0) / 10.0))))
         h1 = max(0, min(35, int(math.floor((east - 1e-9 + 180.0) / 10.0))))
         v0 = max(0, min(17, int(math.floor((90.0 - north) / 10.0))))

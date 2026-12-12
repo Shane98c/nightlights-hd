@@ -338,4 +338,34 @@ def test_arctic_noise_floor_suppresses_aurora_haze_and_bridge_stays_lit(tmp_path
     assert int(rgba_br[..., 3].max()) > 90
 
 
+def test_viirs_noise_floor_and_has_lit_pixels_arctic_skip() -> None:
+    """Shared latitude-aware noise floor skips Arctic 1.0 nW haze in has_lit_pixels."""
+    from nightlights_hd.viirs import ViirsProvider, viirs_noise_floor_nw
+
+    assert viirs_noise_floor_nw(0.0) == 0.50
+    assert viirs_noise_floor_nw(52.0) == 0.50
+    assert 0.85 < viirs_noise_floor_nw(61.2) < 0.96
+    assert viirs_noise_floor_nw(70.0) == 1.15
+
+    class _ConstViirs(ViirsProvider):
+        def __init__(self, val: float) -> None:
+            self.val = val
+
+        def read_mercator(self, bounds_3857, width, height):
+            return np.full((height, width), 0.1, dtype=np.float32)
+
+        def read_raw_radiance_mercator(self, bounds_3857, width, height):
+            return np.full((height, width), self.val, dtype=np.float32), np.ones((height, width), dtype=bool)
+
+        def attribution(self) -> str:
+            return "const"
+
+    vp = _ConstViirs(1.0)
+    mid_lat = (*lonlat_to_mercator(-111.0, 40.0), *lonlat_to_mercator(-110.5, 40.5))
+    arctic = (*lonlat_to_mercator(-149.9, 65.0), *lonlat_to_mercator(-149.0, 65.5))
+    assert vp.has_lit_pixels(mid_lat) is True
+    assert vp.has_lit_pixels(arctic) is False
+
+
+
 
