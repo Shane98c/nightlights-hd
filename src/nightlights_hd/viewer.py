@@ -258,7 +258,7 @@ map.on("load", () => {{
     const sid = "iss-src-" + sc.id;
     map.addSource(sid, {{
       type: "image",
-      url: window.location.origin + "/iss/" + sc.file + "?v=2",
+      url: window.location.origin + "/iss/" + sc.file + "?v=3",
       coordinates: sc.coordinates,
     }});
     map.addLayer({{
