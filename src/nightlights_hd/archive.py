@@ -64,18 +64,23 @@ def downsample_quad(
 
     arr = canvas.astype(np.float32) / 255.0
     a = arr[..., 3:4]
-    premul = arr[..., :3] * a
+    disp = arr[..., :3] * a
 
-    # 2x2 block average in premultiplied space
-    premul_avg = premul.reshape(TILE_SIZE, 2, TILE_SIZE, 2, 3).mean(axis=(1, 3))
-    a_blocks = a.reshape(TILE_SIZE, 2, TILE_SIZE, 2, 1)
-    a_avg = a_blocks.mean(axis=(1, 3))
-    a_max = a_blocks.max(axis=(1, 3))
+    # Integrate optical flux in linear light (gamma 2.2) across the 2x2 child block and
+    # re-encode to display space. Averaging gamma-encoded pixels directly loses ~50% energy
+    # per zoom level on sparse night-light grids; linear integration preserves true city and
+    # town brightness across z12 -> z0 while preserving exact straight-alpha RGB chroma.
+    gamma = 2.2
+    lin = np.power(np.clip(disp, 0.0, 1.0), gamma)
+    lin_blocks = lin.reshape(TILE_SIZE, 2, TILE_SIZE, 2, 3)
+    lin_avg = lin_blocks.mean(axis=(1, 3))
+    lin_max = lin_blocks.max(axis=(1, 3))
+    # Gentle 6% linear peak lift keeps razor-thin bridges and tiny towns crisp at low zooms
+    lin_out = np.clip(0.94 * lin_avg + 0.06 * lin_max, 0.0, 1.0)
+    disp_out = np.power(lin_out, 1.0 / gamma)
 
-    # Energy-conserving premultiplied downsampling with a gentle bounded visibility lift
-    # (avoids the ~8.75x 4-level opacity compounding of heavier max-blending)
-    a_out = np.clip(0.92 * a_avg + 0.08 * a_max, 0.0, 1.0)
-    rgb_out = np.where(a_avg > 1e-4, premul_avg / np.maximum(a_avg, 1e-4), 0.0)
+    a_out = np.clip(disp_out.max(axis=-1, keepdims=True), 0.0, 1.0)
+    rgb_out = np.where(a_out > 1e-4, disp_out / np.maximum(a_out, 1e-4), 0.0)
     rgb_out = np.clip(rgb_out, 0.0, 1.0)
 
     out = np.empty((TILE_SIZE, TILE_SIZE, 4), dtype=np.uint8)

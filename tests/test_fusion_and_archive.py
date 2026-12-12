@@ -188,6 +188,14 @@ def test_pmtiles_roundtrip_and_overviews(tmp_path: Path) -> None:
     assert int(parent[64, 64, 3]) > 100
     assert int(parent[200, 200, 3]) == 0
 
+    # Verify linear-light (gamma 2.2) integration preserves sparse point-light visibility
+    # instead of losing >50% energy per zoom level under gamma-encoded averaging.
+    sparse = np.zeros((256, 256, 4), dtype=np.uint8)
+    sparse[0::2, 0::2] = (255, 220, 170, 220)  # 1 of 4 pixels lit
+    p_sparse = downsample_quad(sparse, None, None, None)
+    # Gamma-space average would be 220/4 = 55; linear-light integration yields ~120+.
+    assert int(p_sparse[32, 32, 3]) > 110
+
 
 def test_lossless_overview_preserves_orange_chroma(tmp_path: Path) -> None:
     """Verify isolated saturated orange lights stay orange (not gray) across 3 overview zooms."""
