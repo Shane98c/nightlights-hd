@@ -739,3 +739,21 @@ def test_viirs_overviews_conserve_area_weighted_radiance_and_hierarchy(tmp_path:
     assert int(blended[0, 0, 3]) == 0
     assert 140 < int(blended[15, 15, 3]) < 170
     assert int(blended[15, 15, 0]) == int(blended[15, 15, 1]) == int(blended[15, 15, 2])
+
+
+def test_viewer_html_embeds_bounds_and_comparison_layers() -> None:
+    from nightlights_hd.viewer import _build_viewer_html
+
+    header = {
+        "min_lon_e7": int(-124.6 * 1e7),
+        "min_lat_e7": int(32.4 * 1e7),
+        "max_lon_e7": int(-114.0 * 1e7),
+        "max_lat_e7": int(42.1 * 1e7),
+        "min_zoom": 0,
+        "max_zoom": 12,
+    }
+    html_text = _build_viewer_html("california-vnp2025-z12.pmtiles", header, "2026-12-10").decode()
+    assert "california-vnp2025-z12.pmtiles" in html_text
+    assert "SF Bay" in html_text
+    assert "Tokyo" not in html_text
+    assert "VIIRS_NOAA21_GapFilled_BRDF_Corrected_DayNightBand_Radiance" in html_text

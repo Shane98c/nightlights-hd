@@ -17,7 +17,7 @@ Standard global nighttime lights from NASA/NOAA **VIIRS Day/Night Band** (`VNP46
    - **Ports, rail yards & industrial hubs (`base/land_use`):** world-anchored Mercator floodlight mast grids (seam-free across tile boundaries) with VIIRS-adaptive high-mast density so 24/7 container terminals and refineries shine cool-white while quiet suburban warehouses stay restrained.
    - **Airports, piers & parking (`base/infrastructure`):** world-anchored floodlights on airport aprons/gates, piers/quays, storage tanks, and VIIRS-gated surface parking lots—lighting terminals and container docks while keeping unlit runways and rural trailhead parking pitch dark.
 2. **Bounded local radiance conservation (`VNP46A4` linear `nW/cm²/sr`):** Every emitter's linear flux is conserved against real `float32` NASA Black Marble `VNP46A4` Collection 2.0 annual radiance via 2 damped VIIRS-scale iterations (`σ ≈ 220 m`, density-adaptive gain limits, support-weighted amplification, and hard dark-terrain gating guaranteeing `0.00%` dark-terrain leak). Isolated high-prominence unmapped VIIRS peaks (such as Permian/Bakken gas flares or offshore platforms) render as crisp 1900K pinpoint emitters.
-3. **Tight flight-altitude optical PSF, lossless overview pyramid & single-pass WebP:** Linear HDR RGB is convolved with a sharp pointillist PSF (`91%` core, `7.5%` halation, `1.5%` bright-hub skyglow), mapped through an urban-density-adaptive logarithmic curve with exact straight-alpha compositing, staged as lossless PNGs across `z0–z12` overviews (preventing multi-generation WebP chroma desaturation), and encoded to WebP once on PMTiles export.
+3. **Tight flight-altitude optical PSF, native `VNP46A4` low-zoom pyramid & single-pass WebP:** Linear HDR RGB is convolved with a sharp pointillist PSF (`91%` core, `7.5%` halation, `1.5%` bright-hub skyglow), mapped through an urban-density-adaptive logarithmic curve with exact straight-alpha compositing, and reduced across `z12 → z9` in flux-conserving linear light (`γ = 2.2`). For continental and global scale (`z0–z6`), native ~460 m `VNP46A4` granules are stitched seamlessly across `10°` boundaries and aggregated with exact `cos²(lat)` spherical-area weights (preserving metro-to-town hierarchy with zero recursive blowout), then smoothly blended in perceptual display space across `z9 → z7`. All overviews stage as lossless PNG and encode to WebP once on PMTiles export.
 4. **Regional Overture chunking (`--overture-chunk-deg`):** Pending lit tile blocks are batched into geographic chunks (default `2°×2°`), skipping dark ocean/wilderness chunks on the native VIIRS grid before touching S3 and writing `xmin/ymin/xmax/ymax` columns for fast local DuckDB predicate pushdown across parallel worker processes (`--cleanup-chunk-cache` keeps disk usage bounded on CONUS/global builds).
 
 An alternative `--mode dasymetric` (pure `VNP46A4` × ESA WorldCover 10 m, **CC-BY-4.0**) is also included for workflows that require avoiding ODbL road/building features.
@@ -81,7 +81,22 @@ uv run nightlights-hd build \
 
 After an interruption, repeat the command with `--resume` and the same rendering settings. A mismatched or unversioned stage with existing data is rejected. Omitting `--resume` resets the stage. Before generating overviews and exporting, the build checks free space for SQLite growth and for both the temporary and final PMTiles data.
 
-### 4. Inspect or render a QA crop
+### 4. Interactive demo & local viewer
+
+Launch the built-in MapLibre GL JS viewer (OpenFreeMap Dark, zero API key) to inspect any local `.pmtiles` archive across `z0–z12` and toggle live against **NASA GIBS NOAA-21 (latest daily BRDF-corrected Black Marble)** and **NASA GIBS 2016**:
+
+```bash
+uv run nightlights-hd serve dist/sf-bay-emitters-z12.pmtiles --port 8787
+# Open http://127.0.0.1:8787/
+```
+
+For static hosting (GitHub Pages, Source Cooperative, or Cloudflare R2) with no tile server, open [`demo/index.html`](demo/index.html) and pass your hosted archive URL:
+
+```text
+demo/index.html?url=https://data.source.coop/<account>/<repo>/nightlights-hd-2025-z12.pmtiles
+```
+
+### 5. Inspect or render a QA crop
 
 ```bash
 uv run nightlights-hd inspect dist/sf-bay-emitters-z12.pmtiles

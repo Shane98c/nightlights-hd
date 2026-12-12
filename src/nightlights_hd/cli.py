@@ -701,6 +701,18 @@ def cmd_render_preview(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_serve(args: argparse.Namespace) -> int:
+    from nightlights_hd.viewer import serve_pmtiles
+
+    serve_pmtiles(
+        Path(args.pmtiles),
+        host=args.host,
+        port=args.port,
+        nasa_latest_date=args.nasa_date,
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="nightlights-hd",
@@ -785,6 +797,20 @@ def main(argv: list[str] | None = None) -> int:
     p_prev.add_argument("--height", type=int, default=560)
     p_prev.add_argument("-o", "--out", required=True)
     p_prev.set_defaults(func=cmd_render_preview)
+
+    p_serve = sub.add_parser(
+        "serve",
+        help="Launch an interactive MapLibre web viewer comparing a PMTiles archive against NASA GIBS.",
+    )
+    p_serve.add_argument("pmtiles", help="Path to a local .pmtiles archive.")
+    p_serve.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1).")
+    p_serve.add_argument("--port", type=int, default=8787, help="Port (default: 8787).")
+    p_serve.add_argument(
+        "--nasa-date",
+        default=None,
+        help="Optional YYYY-MM-DD date for the NASA GIBS NOAA-21 comparison layer (default: 2 days ago).",
+    )
+    p_serve.set_defaults(func=cmd_serve)
 
     args = parser.parse_args(argv)
     return args.func(args)
