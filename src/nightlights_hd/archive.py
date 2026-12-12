@@ -234,7 +234,7 @@ class TileStageDB:
         use_native_viirs = (
             isinstance(viirs_provider, Vnp46a4Provider)
             and bounds is not None
-            and min_zoom <= 8
+            and min_zoom <= 9
             and max_zoom > min_zoom
         )
         emitter_min_zoom = max(min_zoom, 7) if use_native_viirs else min_zoom

@@ -37,12 +37,21 @@ EARTH_RADIUS_M = 6378137.0
 VIIRS_GRID_PX_PER_DEG = 240.0  # 15 arcsec native VNP46A4 grid (2400 px per 10 deg)
 VIIRS_NATIVE_PIXEL_M = 463.0
 
-# Linear-light native VIIRS blend weights at the z8 -> z7 handoff (z <= 6 is 100% native
-# area-weighted VNP46A4, z >= 9 is 100% crisp emitter pyramid with zero VIIRS skyglow haze
-# over coastlines/hills).
+# Perceptual display-space native VIIRS blend weights and per-pixel noise toes across the
+# z9 -> z6 handoff (z <= 6 is 100% native area-weighted VNP46A4, z >= 10 is 100% crisp
+# emitter pyramid). Blending in display space (matching MapLibre/Mapbox GL tile crossfades)
+# spreads the transition evenly (~30-40 brightness/zoom) instead of front-loading >60% of
+# the jump onto a single zoom step, while higher per-pixel toes at z9-z8 suppress VIIRS
+# PSF ocean/hill skyglow without any cross-tile blur or seams.
 VIIRS_BLEND_WEIGHTS: dict[int, float] = {
-    8: 0.35,
-    7: 0.85,
+    9: 0.22,
+    8: 0.50,
+    7: 0.78,
+}
+VIIRS_BLEND_TOES_NW: dict[int, float] = {
+    9: 2.5,
+    8: 0.6,
+    7: 0.02,
 }
 
 # Single constant physical radiance-to-display curve evaluated ONCE per zoom on conserved
@@ -264,7 +273,12 @@ def blend_emitter_and_viirs(
     viirs_rgba: np.ndarray | None,
     viirs_weight: float,
 ) -> np.ndarray:
-    """Blend an emitter-derived overview tile and a native VIIRS tile in linear light."""
+    """Blend an emitter-derived overview tile and a native VIIRS tile in perceptual display space.
+
+    Matches MapLibre/Mapbox GL display-space tile fading so brightness steps evenly across
+    zoom levels (avoiding the gamma-2.2 front-loading jump) while preserving exact straight-alpha
+    chroma, zero-support transparency, and strict grayscale neutrality.
+    """
     w = float(np.clip(viirs_weight, 0.0, 1.0))
     if emitter_rgba is None and viirs_rgba is None:
         return np.zeros((TILE_SIZE, TILE_SIZE, 4), dtype=np.uint8)
@@ -273,21 +287,19 @@ def blend_emitter_and_viirs(
     if w >= 1.0:
         return viirs_rgba.copy() if viirs_rgba is not None else np.zeros((TILE_SIZE, TILE_SIZE, 4), dtype=np.uint8)
 
-    gamma = 2.2
     if emitter_rgba is not None:
         e_arr = emitter_rgba.astype(np.float32) / 255.0
-        lin_e = np.power(np.clip(e_arr[..., :3] * e_arr[..., 3:4], 0.0, 1.0), gamma)
+        disp_e = np.clip(e_arr[..., :3] * e_arr[..., 3:4], 0.0, 1.0)
     else:
-        lin_e = np.zeros((TILE_SIZE, TILE_SIZE, 3), dtype=np.float32)
+        disp_e = np.zeros((TILE_SIZE, TILE_SIZE, 3), dtype=np.float32)
 
     if viirs_rgba is not None:
         v_arr = viirs_rgba.astype(np.float32) / 255.0
-        lin_v = np.power(np.clip(v_arr[..., :3] * v_arr[..., 3:4], 0.0, 1.0), gamma)
+        disp_v = np.clip(v_arr[..., :3] * v_arr[..., 3:4], 0.0, 1.0)
     else:
-        lin_v = np.zeros((TILE_SIZE, TILE_SIZE, 3), dtype=np.float32)
+        disp_v = np.zeros((TILE_SIZE, TILE_SIZE, 3), dtype=np.float32)
 
-    lin_out = np.clip((1.0 - w) * lin_e + w * lin_v, 0.0, 1.0)
-    disp_out = np.power(lin_out, 1.0 / gamma)
+    disp_out = np.clip((1.0 - w) * disp_e + w * disp_v, 0.0, 1.0)
 
     a_out = np.clip(disp_out.max(axis=-1, keepdims=True), 0.0, 1.0)
     rgb_out = np.where(a_out > 1e-4, disp_out / np.maximum(a_out, 1e-4), 0.0)
@@ -310,16 +322,16 @@ def build_viirs_low_zoom_overviews(
     min_zoom: int = 0,
     palette: str = "warm",
 ) -> dict[int, int]:
-    """Populate z8-z0 in TileStageDB using native area-weighted VNP46A4 radiance.
+    """Populate z9-z0 in TileStageDB using native area-weighted VNP46A4 radiance.
 
     Assumes clean unblended emitter overviews down to max(min_zoom, 7) are already staged
-    in `db`. Blends z8 (35% VIIRS) and z7 (85% VIIRS) in linear light, and streams z8->z6
-    grouped by z6 parent to keep peak RAM under ~300 MB even on global builds.
+    in `db`. Blends z9 (22%), z8 (50%), and z7 (78%) in perceptual display space, and
+    streams z8->z6 grouped by z6 parent to keep peak RAM under ~300 MB globally.
     """
     from nightlights_hd.archive import decode_tile_rgba, encode_tile_png
 
     counts: dict[int, int] = {}
-    if min_zoom > 8:
+    if min_zoom > 9:
         return counts
 
     # 1. Discover lit z8 tiles inside bounds (union of staged emitter z8 tiles + VIIRS-lit z8 tiles).
@@ -335,7 +347,44 @@ def build_viirs_low_zoom_overviews(
             if viirs_provider.has_lit_pixels(tile_bounds_mercator(8, tx, ty)):
                 lit_z8.add((tx, ty))
 
-    # 2. Stream z8 -> z7 -> z6 grouped by z6 parent to bound peak memory globally.
+    # 2. Smooth z9 transition (22% display VIIRS with 2.5 nW PSF-haze toe, zero ocean halo).
+    if min_zoom <= 9 < max_zoom:
+        w9 = VIIRS_BLEND_WEIGHTS[9]
+        toe9 = VIIRS_BLEND_TOES_NW[9]
+        staged_z9_rows = db.con.execute("SELECT x, y, data FROM tiles WHERE z = 9").fetchall()
+        staged_z9 = {(x, y): data for x, y, data in staged_z9_rows}
+        z9_xmin, z9_xmax, z9_ymin, z9_ymax = tile_range_for_bbox(bounds, 9)
+        target_z9: set[tuple[int, int]] = set(staged_z9.keys())
+        for x8, y8 in lit_z8:
+            for dy in (0, 1):
+                for dx in (0, 1):
+                    x9, y9 = x8 * 2 + dx, y8 * 2 + dy
+                    if z9_xmin <= x9 <= z9_xmax and z9_ymin <= y9 <= z9_ymax:
+                        target_z9.add((x9, y9))
+
+        batch9: list[tuple[int, int, int, bytes]] = []
+        for x9, y9 in sorted(target_z9):
+            emit_rgba = decode_tile_rgba(staged_z9[(x9, y9)]) if (x9, y9) in staged_z9 else None
+            rad9 = render_viirs_radiance_tile(viirs_provider, 9, x9, y9, bounds=bounds)
+            viirs_rgba = (
+                radiance_to_rgba(rad9, palette=palette, toe_nw=toe9)
+                if float(rad9.max()) > toe9
+                else None
+            )
+            blended = blend_emitter_and_viirs(emit_rgba, viirs_rgba, w9)
+            if blended[..., 3].max() >= 2:
+                batch9.append((9, x9, y9, encode_tile_png(blended)))
+                if len(batch9) >= 500:
+                    db.put_tiles(batch9)
+                    batch9.clear()
+        if batch9:
+            db.put_tiles(batch9)
+        counts[9] = int(db.con.execute("SELECT COUNT(*) FROM tiles WHERE z = 9").fetchone()[0])
+
+    if min_zoom > 8:
+        return counts
+
+    # 3. Stream z8 -> z7 -> z6 grouped by z6 parent to bound peak memory globally.
     z6_groups: dict[tuple[int, int], list[tuple[int, int]]] = {}
     for x8, y8 in lit_z8:
         z6_groups.setdefault((x8 >> 2, y8 >> 2), []).append((x8, y8))
@@ -346,7 +395,9 @@ def build_viirs_low_zoom_overviews(
     batch6: list[tuple[int, int, int, bytes]] = []
 
     w8 = VIIRS_BLEND_WEIGHTS[8]
+    toe8 = VIIRS_BLEND_TOES_NW[8]
     w7 = VIIRS_BLEND_WEIGHTS[7]
+    toe7 = VIIRS_BLEND_TOES_NW[7]
     for (x6, y6), group_z8 in sorted(z6_groups.items()):
         rad_z8_map: dict[tuple[int, int], np.ndarray] = {}
         for x8, y8 in group_z8:
@@ -360,7 +411,9 @@ def build_viirs_low_zoom_overviews(
                 ).fetchone()
                 emit_rgba = decode_tile_rgba(row[0]) if row is not None else None
                 viirs_rgba = (
-                    radiance_to_rgba(rad8, palette=palette) if float(rad8.max()) > 0.0 else None
+                    radiance_to_rgba(rad8, palette=palette, toe_nw=toe8)
+                    if float(rad8.max()) > toe8
+                    else None
                 )
                 blended = blend_emitter_and_viirs(emit_rgba, viirs_rgba, w8)
                 if blended[..., 3].max() >= 2:
@@ -392,7 +445,7 @@ def build_viirs_low_zoom_overviews(
                             "SELECT data FROM tiles WHERE z = 7 AND x = ? AND y = ?", (x7, y7)
                         ).fetchone()
                         emit7 = decode_tile_rgba(row7[0]) if row7 is not None else None
-                        viirs7 = radiance_to_rgba(rad7, palette=palette)
+                        viirs7 = radiance_to_rgba(rad7, palette=palette, toe_nw=toe7)
                         rgba7 = blend_emitter_and_viirs(emit7, viirs7, w7)
                         if rgba7[..., 3].max() >= 2:
                             batch7.append((7, x7, y7, encode_tile_png(rgba7)))
