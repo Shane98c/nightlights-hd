@@ -73,10 +73,13 @@ uv run nightlights-hd build \
   --viirs-source vnp46a4 \
   --year 2025 \
   --overture-chunk-deg 4.0 \
+  --cleanup-chunk-cache \
   --workers 8 \
   --resume \
   -o dist/nightlights-hd-2025-z12.pmtiles
 ```
+
+After an interruption, repeat the command with `--resume` and the same rendering settings. A mismatched or unversioned stage with existing data is rejected. Omitting `--resume` resets the stage. Before generating overviews and exporting, the build checks free space for SQLite growth and for both the temporary and final PMTiles data.
 
 ### 4. Inspect or render a QA crop
 

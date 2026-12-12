@@ -10,6 +10,9 @@ physical-meter optical PSF, and a single luminance-preserving photographic curve
 from __future__ import annotations
 
 import math
+import os
+from collections.abc import Iterator
+from functools import lru_cache
 from pathlib import Path
 
 import duckdb
@@ -17,8 +20,20 @@ import numpy as np
 import shapely
 from scipy.ndimage import gaussian_filter, maximum_filter, uniform_filter
 
-from .tiling import ORIGIN_SHIFT
+from .tiling import ORIGIN_SHIFT, lonlat_to_mercator
 from .viirs import inverse_tonemap_radiance, viirs_noise_floor_nw
+
+
+@lru_cache(maxsize=1)
+def _render_connection(pid: int) -> duckdb.DuckDBPyConnection:
+    """One bounded local reader per process, including after a fork."""
+    con = duckdb.connect()
+    con.execute("SET threads=2; SET memory_limit='2GB';")
+    try:
+        con.execute("LOAD spatial")
+    except duckdb.IOException:
+        con.execute("INSTALL spatial; LOAD spatial")
+    return con
 
 
 def _norm_luma(rgb: tuple[float, float, float]) -> np.ndarray:
@@ -251,6 +266,42 @@ def _sample_grid_at_mercator(
     return grid[iy, ix]
 
 
+def _floodlight_strips(
+    geom: shapely.Geometry,
+    bounds_3857: tuple[float, float, float, float],
+    step_m: float,
+    salt: float,
+    jitter: float,
+) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """Yield at most 20k candidates at once on a polygon-stable world grid."""
+    minx, miny, maxx, maxy = bounds_3857
+    west, south, east, north = geom.bounds
+    gx0, gy0 = lonlat_to_mercator(west, south)
+    gx1, gy1 = lonlat_to_mercator(east, north)
+    if gx1 < minx or gx0 > maxx or gy1 < miny or gy0 > maxy:
+        return
+    # Use the full, unclipped geometry for both sides of any block boundary.
+    step = step_m / max(math.cos(math.radians(geom.centroid.y)), 0.25)
+    ix0, ix1 = math.floor(max(minx, gx0) / step), math.ceil(min(maxx, gx1) / step)
+    iy0, iy1 = math.floor(max(miny, gy0) / step), math.ceil(min(maxy, gy1) / step)
+    limit = 20_000
+    shapely.prepare(geom)
+    for x0 in range(ix0, ix1, limit):
+        xs = (np.arange(x0, min(ix1, x0 + limit), dtype=np.float64) + 0.5) * step
+        rows = limit // len(xs)
+        for y0 in range(iy0, iy1, rows):
+            ys = (np.arange(y0, min(iy1, y0 + rows), dtype=np.float64) + 0.5) * step
+            xx, yy = np.meshgrid(xs, ys)
+            mx, my = xx.ravel(), yy.ravel()
+            mx = mx + (_hash01(mx, my, salt) - 0.5) * (step * jitter)
+            my = my + (_hash01(mx, my, salt + 1) - 0.5) * (step * jitter)
+            lon = (mx / ORIGIN_SHIFT) * 180.0
+            lat = np.degrees(2 * np.arctan(np.exp(my / ORIGIN_SHIFT * math.pi)) - math.pi / 2)
+            inside = shapely.contains_xy(geom, lon, lat)
+            if np.any(inside):
+                yield mx[inside], my[inside]
+
+
 def render_point_emitters(
     bounds_3857: tuple[float, float, float, float],
     width: int,
@@ -315,13 +366,12 @@ def render_point_emitters(
 
     # Fraction of the surrounding 4 km square with sustained night lighting.
     # Cap the radius at high latitudes to leave room for smoothing inside
-    # the 96-pixel tile halo. Never normalize against the viewport.
+    # the padded tile halo. Never normalize against the viewport.
     footprint = tuple(2 * min(68, round(2000 / max(step, 6.0))) + 1 for step in (dy_m, dx_m))
     urban = uniform_filter(np.clip((v_obs - 5.0) / 15.0, 0.0, 1.0), size=footprint)
 
     hdr_prior = np.zeros((height, width, 3), dtype=np.float32)
-    con = duckdb.connect()
-    con.execute("INSTALL spatial; LOAD spatial;")
+    con = _render_connection(os.getpid())
 
     deg_m_lat = 111320.0
     deg_m_lon = 111320.0 * cos_lat
@@ -691,94 +741,43 @@ def render_point_emitters(
         WHERE lclass IN ({", ".join(f"'{c}'" for c in INDUSTRIAL_YARD_CLASSES)}){lu_bbox_sql}
         """
     ).fetchall()
-    mast_mx, mast_my, mast_fl, mast_col = [], [], [], []
     for wkb, _sub, lcls in lu_rows:
         geom = shapely.from_wkb(bytes(wkb))
         if geom is None or geom.is_empty:
             continue
-        gx0, gy0, gx1, gy1 = geom.bounds
-        if gx1 < west or gx0 > east or gy1 < south or gy0 > north:
-            continue
         is_port = lcls in PORT_YARD_CLASSES
         step_m = 72.0 if is_port else 80.0
-        # Anchor grid to global integer coordinates in Mercator so adjacent tile blocks match 100%!
-        step_3857 = step_m / max(cos_lat, 0.25)
-        b_minx = max(minx, (gx0 / 180.0) * ORIGIN_SHIFT)
-        b_maxx = min(maxx, (gx1 / 180.0) * ORIGIN_SHIFT)
-        b_miny = max(
-            miny,
-            math.log(math.tan((90.0 + max(gy0, -85.0)) * math.pi / 360.0))
-            * (ORIGIN_SHIFT / math.pi),
-        )
-        b_maxy = min(
-            maxy,
-            math.log(math.tan((90.0 + min(gy1, 85.0)) * math.pi / 360.0))
-            * (ORIGIN_SHIFT / math.pi),
-        )
-        ix0, ix1 = int(math.floor(b_minx / step_3857)), int(math.ceil(b_maxx / step_3857))
-        iy0, iy1 = int(math.floor(b_miny / step_3857)), int(math.ceil(b_maxy / step_3857))
-        if ix1 <= ix0 or iy1 <= iy0:
-            continue
-        # Process large polygons safely in capped row chunks instead of silently dropping them
-        xs_m = (np.arange(ix0, ix1, dtype=np.float64) + 0.5) * step_3857
-        ys_m = (np.arange(iy0, iy1, dtype=np.float64) + 0.5) * step_3857
-        if len(xs_m) * len(ys_m) > 40000:
-            continue
-        xx_m, yy_m = np.meshgrid(xs_m, ys_m)
-        px_m, py_m = xx_m.ravel(), yy_m.ravel()
-        # Deterministic world-anchored jitter before containment test
-        px_m = px_m + (_hash01(px_m, py_m, 14.0) - 0.5) * (step_3857 * 0.60)
-        py_m = py_m + (_hash01(px_m, py_m, 15.0) - 0.5) * (step_3857 * 0.60)
-        pts_lon = (px_m / ORIGIN_SHIFT) * 180.0
-        pts_lat = (
-            180.0 / math.pi * (2.0 * np.arctan(np.exp((py_m / ORIGIN_SHIFT) * math.pi)) - math.pi / 2.0)
-        )
-        inside = shapely.contains(geom, shapely.points(pts_lon, pts_lat))
-        if not np.any(inside):
-            continue
-        mmx, mmy = px_m[inside], py_m[inside]
-        hm = _hash01(mmx, mmy, 9.0)
-        is_rail = lcls == "railway"
-        loc_mv = _sample_grid_at_mercator(v_obs, mmx, mmy, bounds_3857)
-        if is_rail:
-            # Only light genuinely bright urban rail freight/classification yards, never dark tracks
-            keep = (hm > 0.42) & (loc_mv > 12.0)
-        else:
-            # High-VIIRS (>60 nW) container ports & 24/7 floodlit industrial yards get dense
-            # high-mast lighting while quiet suburban warehouses stay sparse.
-            thresh = np.where(loc_mv > 60.0, 0.16, 0.24 if is_port else 0.42)
-            keep = hm > thresh
-        if not np.any(keep):
-            continue
-        mmx, mmy, hm, loc_mv = mmx[keep], mmy[keep], hm[keep], loc_mv[keep]
-        if is_rail:
-            base_m = np.full(len(hm), 1.85, dtype=np.float32)
-        elif is_port:
-            base_m = np.where(loc_mv > 60.0, 3.20, 2.50).astype(np.float32)
-        else:
-            base_m = np.where(loc_mv > 60.0, 2.75, 1.75).astype(np.float32)
-        mfl = (base_m * (0.55 + 0.90 * hm) * area_scale).astype(np.float32)
-        # Empirical ISS chromaticity: ports/industrial/rail yards are the coolest-white
-        # features on Earth (B/R = 0.90-0.94), with selective amber sodium masts.
-        h_mc = _hash01(mmx, mmy, 10.0)
-        mc = np.where(
-            (h_mc > 0.35)[:, None],
-            np.where((h_mc > 0.65)[:, None], COLOR_COOL_LED, COLOR_NEUTRAL_LED),
-            COLOR_HPS_DEEP,
-        )
-        mast_mx.append(mmx)
-        mast_my.append(mmy)
-        mast_fl.append(mfl)
-        mast_col.append(mc.astype(np.float32))
-    if mast_mx:
-        _splat_points(
-            hdr_prior,
-            np.concatenate(mast_mx),
-            np.concatenate(mast_my),
-            np.concatenate(mast_fl),
-            np.concatenate(mast_col),
-            bounds_3857,
-        )
+        for mmx, mmy in _floodlight_strips(geom, bounds_3857, step_m, 14.0, 0.60):
+            hm = _hash01(mmx, mmy, 9.0)
+            is_rail = lcls == "railway"
+            loc_mv = _sample_grid_at_mercator(v_obs, mmx, mmy, bounds_3857)
+            if is_rail:
+                # Only light genuinely bright urban rail freight/classification yards, never dark tracks
+                keep = (hm > 0.42) & (loc_mv > 12.0)
+            else:
+                # High-VIIRS (>60 nW) container ports & 24/7 floodlit industrial yards get dense
+                # high-mast lighting while quiet suburban warehouses stay sparse.
+                thresh = np.where(loc_mv > 60.0, 0.16, 0.24 if is_port else 0.42)
+                keep = hm > thresh
+            if not np.any(keep):
+                continue
+            mmx, mmy, hm, loc_mv = mmx[keep], mmy[keep], hm[keep], loc_mv[keep]
+            if is_rail:
+                base_m = np.full(len(hm), 1.85, dtype=np.float32)
+            elif is_port:
+                base_m = np.where(loc_mv > 60.0, 3.20, 2.50).astype(np.float32)
+            else:
+                base_m = np.where(loc_mv > 60.0, 2.75, 1.75).astype(np.float32)
+            mfl = (base_m * (0.55 + 0.90 * hm) * area_scale).astype(np.float32)
+            # Empirical ISS chromaticity: ports/industrial/rail yards are the coolest-white
+            # features on Earth (B/R = 0.90-0.94), with selective amber sodium masts.
+            h_mc = _hash01(mmx, mmy, 10.0)
+            mc = np.where(
+                (h_mc > 0.35)[:, None],
+                np.where((h_mc > 0.65)[:, None], COLOR_COOL_LED, COLOR_NEUTRAL_LED),
+                COLOR_HPS_DEEP,
+            )
+            _splat_points(hdr_prior, mmx, mmy, mfl, mc, bounds_3857)
 
     # ------------------------------------------------------------------
     # 4b. World-Anchored Infrastructure: Airport Aprons/Gates, Piers, Tanks & Parking
@@ -843,73 +842,37 @@ def render_point_emitters(
                 continue
             if gtype not in ("Polygon", "MultiPolygon"):
                 continue
-            gx0, gy0, gx1, gy1 = geom.bounds
-            if gx1 < west or gx0 > east or gy1 < south or gy0 > north:
-                continue
             is_apron = icls == "apron"
             is_park = icls == "parking"
             is_tank_pier = icls in ("pier", "quay", "storage_tank")
             if not (is_apron or is_park or is_tank_pier):
                 continue
             step_m = 65.0 if is_apron else (60.0 if is_tank_pier else 75.0)
-            step_3857 = step_m / max(cos_lat, 0.25)
-            b_minx = max(minx, (gx0 / 180.0) * ORIGIN_SHIFT)
-            b_maxx = min(maxx, (gx1 / 180.0) * ORIGIN_SHIFT)
-            b_miny = max(
-                miny,
-                math.log(math.tan((90.0 + max(gy0, -85.0)) * math.pi / 360.0))
-                * (ORIGIN_SHIFT / math.pi),
-            )
-            b_maxy = min(
-                maxy,
-                math.log(math.tan((90.0 + min(gy1, 85.0)) * math.pi / 360.0))
-                * (ORIGIN_SHIFT / math.pi),
-            )
-            ix0, ix1 = int(math.floor(b_minx / step_3857)), int(math.ceil(b_maxx / step_3857))
-            iy0, iy1 = int(math.floor(b_miny / step_3857)), int(math.ceil(b_maxy / step_3857))
-            if ix1 <= ix0 or iy1 <= iy0 or (ix1 - ix0) * (iy1 - iy0) > 25000:
-                continue
-            xs_m = (np.arange(ix0, ix1, dtype=np.float64) + 0.5) * step_3857
-            ys_m = (np.arange(iy0, iy1, dtype=np.float64) + 0.5) * step_3857
-            xx_m, yy_m = np.meshgrid(xs_m, ys_m)
-            px_m, py_m = xx_m.ravel(), yy_m.ravel()
-            px_m = px_m + (_hash01(px_m, py_m, 16.0) - 0.5) * (step_3857 * 0.55)
-            py_m = py_m + (_hash01(px_m, py_m, 17.0) - 0.5) * (step_3857 * 0.55)
-            pts_lon = (px_m / ORIGIN_SHIFT) * 180.0
-            pts_lat = (
-                180.0 / math.pi * (2.0 * np.arctan(np.exp((py_m / ORIGIN_SHIFT) * math.pi)) - math.pi / 2.0)
-            )
-            inside = shapely.contains(geom, shapely.points(pts_lon, pts_lat))
-            if not np.any(inside):
-                continue
-            imx, imy = px_m[inside], py_m[inside]
-            hi = _hash01(imx, imy, 18.0)
-            loc_iv = _sample_grid_at_mercator(v_obs, imx, imy, bounds_3857)
-            if is_park:
-                # Gate surface parking lots by real VIIRS so unlit park trailheads stay dark
-                keep_i = (hi > 0.38) & (loc_iv > 10.0)
-            elif is_apron:
-                # Major commercial hubs (VIIRS > 45 nW) get full floodlit apron density;
-                # quiet regional/GA aprons stay subtle and unlit strips stay dark.
-                keep_i = (hi > np.where(loc_iv > 45.0, 0.18, 0.48)) & (loc_iv > 8.0)
-            else:
-                keep_i = (hi > 0.30) & (loc_iv > 8.0)
-            if not np.any(keep_i):
-                continue
-            imx, imy, hi, loc_iv = imx[keep_i], imy[keep_i], hi[keep_i], loc_iv[keep_i]
-            if is_apron:
-                base_i = np.where(loc_iv > 45.0, 1.95, 1.05).astype(np.float32)
-            else:
-                base_i = np.full(len(hi), 1.75 if is_tank_pier else 1.55, dtype=np.float32)
-            ifl = (base_i * (0.55 + 0.85 * hi) * area_scale).astype(np.float32)
-            if is_apron or is_tank_pier:
-                ic = np.where((_hash01(imx, imy, 19.0) > 0.30)[:, None], COLOR_COOL_LED, COLOR_NEUTRAL_LED)
-            else:
-                ic = np.where((_hash01(imx, imy, 19.0) > 0.45)[:, None], COLOR_NEUTRAL_LED, COLOR_WARM_GOLD)
-            inf_mx.append(imx)
-            inf_my.append(imy)
-            inf_fl.append(ifl)
-            inf_col.append(ic.astype(np.float32))
+            for imx, imy in _floodlight_strips(geom, bounds_3857, step_m, 16.0, 0.55):
+                hi = _hash01(imx, imy, 18.0)
+                loc_iv = _sample_grid_at_mercator(v_obs, imx, imy, bounds_3857)
+                if is_park:
+                    # Gate surface parking lots by real VIIRS so unlit park trailheads stay dark
+                    keep_i = (hi > 0.38) & (loc_iv > 10.0)
+                elif is_apron:
+                    # Major commercial hubs (VIIRS > 45 nW) get full floodlit apron density;
+                    # quiet regional/GA aprons stay subtle and unlit strips stay dark.
+                    keep_i = (hi > np.where(loc_iv > 45.0, 0.18, 0.48)) & (loc_iv > 8.0)
+                else:
+                    keep_i = (hi > 0.30) & (loc_iv > 8.0)
+                if not np.any(keep_i):
+                    continue
+                imx, imy, hi, loc_iv = imx[keep_i], imy[keep_i], hi[keep_i], loc_iv[keep_i]
+                if is_apron:
+                    base_i = np.where(loc_iv > 45.0, 1.95, 1.05).astype(np.float32)
+                else:
+                    base_i = np.full(len(hi), 1.75 if is_tank_pier else 1.55, dtype=np.float32)
+                ifl = (base_i * (0.55 + 0.85 * hi) * area_scale).astype(np.float32)
+                if is_apron or is_tank_pier:
+                    ic = np.where((_hash01(imx, imy, 19.0) > 0.30)[:, None], COLOR_COOL_LED, COLOR_NEUTRAL_LED)
+                else:
+                    ic = np.where((_hash01(imx, imy, 19.0) > 0.45)[:, None], COLOR_NEUTRAL_LED, COLOR_WARM_GOLD)
+                _splat_points(hdr_prior, imx, imy, ifl, ic, bounds_3857)
         if inf_mx:
             _splat_points(
                 hdr_prior,

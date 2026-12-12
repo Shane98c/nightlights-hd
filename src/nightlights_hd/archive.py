@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import io
 import json
+import shutil
 import sqlite3
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +87,27 @@ def downsample_quad(
     return out
 
 
+class StageError(RuntimeError):
+    """A build cannot safely proceed with the current stage or available disk."""
+
+
+def _check_space(phase: str, *allocations: tuple[Path, int]) -> None:
+    """Combine additional allocations on the same volume, leaving 1 GB for WAL and overhead."""
+    volumes: dict[int, tuple[Path, int]] = {}
+    for path, size in allocations:
+        device = path.stat().st_dev
+        directory, total = volumes.get(device, (path, 1_000_000_000))
+        volumes[device] = directory, total + size
+    for directory, required in volumes.values():
+        free = shutil.disk_usage(directory).free
+        if free < required:
+            raise StageError(
+                f"Insufficient disk space for {phase} on {directory.resolve()}: "
+                f"{free / 1e9:.2f} GB available, estimated {required / 1e9:.2f} GB required. "
+                "Free space or move the build to a larger volume, then retry with --resume."
+            )
+
+
 class TileStageDB:
     """Resumable SQLite staging database for raster tiles before PMTiles packing."""
 
@@ -112,7 +135,37 @@ class TileStageDB:
             ) WITHOUT ROWID
             """
         )
+        self.con.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         self.con.commit()
+
+    def prepare_build(self, fingerprint: dict[str, Any], *, resume: bool) -> None:
+        """Initialize a new stage or verify that all existing blocks are reusable."""
+        encoded = json.dumps(fingerprint, sort_keys=True, allow_nan=False)
+        with self.con:
+            if resume:
+                row = self.con.execute("SELECT value FROM meta WHERE key='fingerprint'").fetchone()
+                if row:
+                    if row[0] != encoded:
+                        old, new = json.loads(row[0]), json.loads(encoded)
+                        changed = sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k))
+                        raise StageError(
+                            f"Cannot --resume {self.path}: build fingerprint mismatch "
+                            f"({', '.join(changed)}). Restore the original options or start "
+                            "a fresh build without --resume."
+                        )
+                    return
+                if self.con.execute(
+                    "SELECT EXISTS(SELECT 1 FROM tiles) OR EXISTS(SELECT 1 FROM completed_blocks)"
+                ).fetchone()[0]:
+                    raise StageError(
+                        f"Cannot --resume {self.path}: missing build fingerprint. "
+                        "Start a fresh build without --resume."
+                    )
+            else:
+                self.con.execute("DELETE FROM tiles")
+                self.con.execute("DELETE FROM completed_blocks")
+                self.con.execute("DELETE FROM meta")
+            self.con.execute("INSERT INTO meta VALUES ('fingerprint', ?)", (encoded,))
 
     def close(self) -> None:
         self.con.close()
@@ -123,25 +176,50 @@ class TileStageDB:
         ).fetchone()
         return row is not None
 
-    def mark_block_done(self, block_id: str) -> None:
-        self.con.execute(
-            "INSERT OR IGNORE INTO completed_blocks (block_id) VALUES (?)", (block_id,)
-        )
-        self.con.commit()
+    def commit_block(self, block_id: str, tiles: list[tuple[int, int, int, bytes]]) -> None:
+        """Publish a block and its completion marker in one transaction, even for dark blocks."""
+        with self.con:
+            self._insert_tiles(tiles)
+            self.con.execute(
+                "INSERT OR IGNORE INTO completed_blocks (block_id) VALUES (?)", (block_id,)
+            )
 
-    def put_tiles(self, tiles: list[tuple[int, int, int, bytes]]) -> None:
-        if not tiles:
-            return
+    def mark_block_done(self, block_id: str) -> None:
+        self.commit_block(block_id, [])
+
+    def _insert_tiles(self, tiles: list[tuple[int, int, int, bytes]]) -> None:
         self.con.executemany(
             "INSERT OR REPLACE INTO tiles (z, x, y, data) VALUES (?, ?, ?, ?)", tiles
         )
-        self.con.commit()
 
-    def build_overviews(self, max_zoom: int, min_zoom: int = 0, webp_quality: int = 86) -> dict[int, int]:
+    def put_tiles(self, tiles: list[tuple[int, int, int, bytes]]) -> None:
+        with self.con:
+            self._insert_tiles(tiles)
+
+    def build_overviews(
+        self, max_zoom: int, min_zoom: int = 0, webp_quality: int = 86, *,
+        output_path: Path | None = None,
+    ) -> dict[int, int]:
         """Recursively downsample tiles from max_zoom down to min_zoom."""
-        counts: dict[int, int] = {}
-        cur = self.con.execute("SELECT COUNT(*) FROM tiles WHERE z = ?", (max_zoom,)).fetchone()
-        counts[max_zoom] = int(cur[0]) if cur else 0
+        count, payload = self.con.execute(
+            "SELECT COUNT(*), COALESCE(SUM(length(data) + 64), 0) FROM tiles WHERE z = ?",
+            (max_zoom,),
+        ).fetchone()
+        # Existing stage pages are already paid for. Allow half again for the
+        # overview pyramid (~1/3 for dense tiles, more for sparse regions).
+        pages = self.con.execute("PRAGMA page_count").fetchone()[0]
+        unused = self.con.execute("PRAGMA freelist_count").fetchone()[0]
+        page_size = self.con.execute("PRAGMA page_size").fetchone()[0]
+        growth = max(0, (pages - unused) // 2 - unused) * page_size if min_zoom < max_zoom else 0
+        allocations = [(self.path.parent, growth)]
+        if output_path is not None:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            estimate = payload + (payload // 2 if min_zoom < max_zoom else 0)
+            allocations.extend([(output_path.parent, estimate), (Path(tempfile.gettempdir()), estimate)])
+        _check_space("SQLite overviews and export" if output_path else "SQLite overviews", *allocations)
+        with self.con:
+            self.con.execute("DELETE FROM tiles WHERE z < ?", (max_zoom,))
+        counts = {max_zoom: count}
 
         for z in range(max_zoom - 1, min_zoom - 1, -1):
             child_z = z + 1
@@ -195,8 +273,18 @@ class TileStageDB:
         Any lossless PNG tiles staged during build/overviews are encoded to WebP once here.
         """
         output_path.parent.mkdir(parents=True, exist_ok=True)
+        # Writer spools tile data in the system temp directory while writing
+        # the output .part. Use staged payload sizes as a conservative WebP estimate.
+        estimate = self.con.execute(
+            "SELECT COALESCE(SUM(length(data) + 64), 0) FROM tiles"
+        ).fetchone()[0]
+        _check_space(
+            "PMTiles export", (output_path.parent, estimate), (Path(tempfile.gettempdir()), estimate)
+        )
+        if not estimate:
+            raise StageError("No lit tiles to export. Check the build bounds and VIIRS source.")
         # Collect (tile_id, z, x, y) sorted by Hilbert tile_id as required by PMTiles v3
-        rows = self.con.execute("SELECT z, x, y FROM tiles").fetchall()
+        rows = self.con.execute("SELECT z, x, y FROM tiles")
         ordered = sorted((zxy_to_tileid(z, x, y), z, x, y) for z, x, y in rows)
 
         west, south, east, north = bounds
@@ -219,17 +307,20 @@ class TileStageDB:
         }
 
         tmp = output_path.with_suffix(".pmtiles.part")
-        with tmp.open("wb") as f:
-            writer = Writer(f)
-            for tile_id, z, x, y in ordered:
-                data = self.con.execute(
-                    "SELECT data FROM tiles WHERE z = ? AND x = ? AND y = ?", (z, x, y)
-                ).fetchone()[0]
-                if data[:4] != b"RIFF":
-                    data = encode_tile_webp(decode_tile_rgba(data), quality=webp_quality)
-                writer.write_tile(tile_id, data)
-            writer.finalize(header, metadata)
-        tmp.replace(output_path)
+        try:
+            with tmp.open("wb") as f:
+                writer = Writer(f)
+                for tile_id, z, x, y in ordered:
+                    data = self.con.execute(
+                        "SELECT data FROM tiles WHERE z = ? AND x = ? AND y = ?", (z, x, y)
+                    ).fetchone()[0]
+                    if data[:4] != b"RIFF":
+                        data = encode_tile_webp(decode_tile_rgba(data), quality=webp_quality)
+                    writer.write_tile(tile_id, data)
+                writer.finalize(header, metadata)
+            tmp.replace(output_path)
+        finally:
+            tmp.unlink(missing_ok=True)
         return inspect_pmtiles(output_path)
 
 

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import os
 import sys
 import time
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -15,6 +18,7 @@ from PIL import Image
 
 from .archive import (
     TILE_SIZE,
+    StageError,
     TileStageDB,
     decode_tile_rgba,
     encode_tile_png,
@@ -29,6 +33,7 @@ from .roads import OvertureRoadsProvider
 from .tiling import (
     ground_resolution_m,
     lonlat_to_tile_float,
+    mercator_pixel_size_m,
     mercator_to_lonlat,
     tile_bounds_mercator,
     tile_range_for_bbox,
@@ -66,6 +71,32 @@ def build_viirs_provider(args: argparse.Namespace, cache_dir: Path | None) -> Vi
     raise ValueError(f"Unknown viirs-source: {args.viirs_source}")
 
 
+@lru_cache(maxsize=1)
+def _worker_viirs(
+    pid: int, source: str, year: int, date: str, geotiff: str | None, cache_dir: Path | None,
+) -> ViirsProvider:
+    # Include the PID so a fork cannot reuse the parent's requests session.
+    config = argparse.Namespace(viirs_source=source, year=year, gibs_date=date, viirs_geotiff=geotiff)
+    return build_viirs_provider(config, cache_dir)
+
+
+def _emitter_extent(
+    z: int, x0: int, x1: int, y0: int, y1: int, margin_px: int | None = None,
+) -> tuple[tuple[float, float, float, float], int]:
+    """Share the padded render footprint with VIIRS screening and Overture prefetch."""
+    minx, _, _, maxy = tile_bounds_mercator(z, x0, y0)
+    _, miny, maxx, _ = tile_bounds_mercator(z, x1, y1)
+    if margin_px is None:
+        _, lat = mercator_to_lonlat(0, (miny + maxy) / 2)
+        pixel_m = max(6.0, ground_resolution_m(lat, z, TILE_SIZE))
+        # Four sigma of the capped background and sky filters plus flare offsets
+        # and bilinear splatting. The halo stays between 96 and 168 px.
+        support = 4 * (min(28, 720 / pixel_m) + min(9.5, 75 / pixel_m))
+        margin_px = max(96, math.ceil(support + 95 / pixel_m + 2))
+    pad_m = margin_px * mercator_pixel_size_m(z, TILE_SIZE)
+    return (minx - pad_m, miny - pad_m, maxx + pad_m, maxy + pad_m), margin_px
+
+
 def process_emitters_block(
     z: int,
     x0: int,
@@ -76,7 +107,7 @@ def process_emitters_block(
     overture_fetcher: OvertureFetcher,
     exposure: float,
     webp_quality: int,
-    margin_px: int = 96,
+    margin_px: int | None = None,
 ) -> list[tuple[int, int, int, bytes]]:
     """Render a seamless block of tiles using radiance-conserving discrete point emitters."""
     cols = x1 - x0 + 1
@@ -84,12 +115,7 @@ def process_emitters_block(
     core_w = cols * TILE_SIZE
     core_h = rows * TILE_SIZE
 
-    minx, _, _, maxy = tile_bounds_mercator(z, x0, y0)
-    _, miny, maxx, _ = tile_bounds_mercator(z, x1, y1)
-
-    px_m_3857 = (maxx - minx) / core_w
-    pad_m = margin_px * px_m_3857
-    padded_bounds = (minx - pad_m, miny - pad_m, maxx + pad_m, maxy + pad_m)
+    padded_bounds, margin_px = _emitter_extent(z, x0, x1, y0, y1, margin_px)
     full_w = core_w + 2 * margin_px
     full_h = core_h + 2 * margin_px
 
@@ -207,7 +233,9 @@ def _worker_run_block(job: dict) -> tuple[str, list[tuple[int, int, int, bytes]]
     """Process-pool entrypoint for parallel tile-block rendering."""
     args = argparse.Namespace(**job["args"])
     cache_dir = Path(args.cache_dir) if args.cache_dir else None
-    viirs_provider = build_viirs_provider(args, cache_dir)
+    viirs_provider = _worker_viirs(
+        os.getpid(), args.viirs_source, args.year, args.gibs_date, args.viirs_geotiff, cache_dir
+    )
     z, bx0, bx1, by0, by1 = job["block"]
     block_id = f"{z}/{bx0}-{bx1}/{by0}-{by1}"
 
@@ -256,6 +284,36 @@ def _worker_run_block(job: dict) -> tuple[str, list[tuple[int, int, int, bytes]]
     return block_id, tiles
 
 
+def _build_fingerprint(args: argparse.Namespace, bbox: tuple[float, float, float, float]) -> dict:
+    fingerprint = {
+        "renderer_version": 2,  # Bump when staged pixels or block screening change.
+        "mode": args.mode,
+        "viirs_source": args.viirs_source,
+        "year": args.year,
+        "overture_release": args.overture_release,
+        "max_zoom": args.max_zoom,
+        "block_tiles": args.block_tiles,
+        "exposure": args.exposure,
+        "bbox": bbox,
+    }
+    if args.viirs_source == "gibs":
+        fingerprint["gibs_date"] = args.gibs_date
+    if args.viirs_source == "geotiff":
+        # A remote GeoTIFF URL may contain credentials.
+        source = args.viirs_geotiff
+        if "://" not in source:
+            source = str(Path(source).resolve())
+        fingerprint["viirs_geotiff"] = hashlib.sha256(source.encode()).hexdigest()
+    if args.mode == "dasymetric":
+        fingerprint.update(
+            roads=args.roads, palette=args.palette, webp_quality=args.webp_quality,
+            oversample=args.oversample,
+        )
+    elif args.overture_prefix:
+        fingerprint["overture_prefix"] = str(Path(args.overture_prefix).resolve())
+    return fingerprint
+
+
 def cmd_build(args: argparse.Namespace) -> int:
     t0 = time.time()
     bbox = (-180.0, -60.0, 180.0, 75.0) if args.global_build else parse_bbox(args.bbox)
@@ -287,6 +345,7 @@ def cmd_build(args: argparse.Namespace) -> int:
 
     db = TileStageDB(stage_path)
     try:
+        db.prepare_build(_build_fingerprint(args, bbox), resume=args.resume)
         pending_blocks = []
         resumed = 0
         for bx0, bx1, by0, by1 in blocks:
@@ -327,27 +386,32 @@ def cmd_build(args: argparse.Namespace) -> int:
             serial_args = {k: v for k, v in vars(args).items() if k != "func"}
             done_blocks = 0
             total_pending = len(pending_blocks)
-            pad_m = 6500.0
 
             # Pre-filter dark ocean/desert/Arctic-tundra chunks via exact native VIIRS grid
             # so background Overture S3 prefetch only ever touches genuinely lit chunks.
             lit_chunks: list[tuple[tuple[float, float, float, float], list[tuple[int, int, int, int]]]] = []
             dark_chunks = 0
             for _ck, c_blocks in sorted(chunk_groups.items()):
-                c_minx = min(tile_bounds_mercator(max_zoom, b[0], b[2])[0] for b in c_blocks)
-                c_maxy = max(tile_bounds_mercator(max_zoom, b[0], b[2])[3] for b in c_blocks)
-                c_maxx = max(tile_bounds_mercator(max_zoom, b[1], b[3])[2] for b in c_blocks)
-                c_miny = min(tile_bounds_mercator(max_zoom, b[1], b[3])[1] for b in c_blocks)
-                c_bounds_3857 = (c_minx - pad_m, c_miny - pad_m, c_maxx + pad_m, c_maxy + pad_m)
-                if not viirs_provider.has_lit_pixels(c_bounds_3857):
-                    for bx0, bx1, by0, by1 in c_blocks:
-                        db.mark_block_done(f"{max_zoom}/{bx0}-{bx1}/{by0}-{by1}")
-                    done_blocks += len(c_blocks)
+                extents = [_emitter_extent(max_zoom, *block)[0] for block in c_blocks]
+                c_bounds_3857 = (
+                    min(b[0] for b in extents), min(b[1] for b in extents),
+                    max(b[2] for b in extents), max(b[3] for b in extents),
+                )
+                chunk_lit = viirs_provider.has_lit_pixels(c_bounds_3857)
+                lit_blocks = []
+                for block, bounds in zip(c_blocks, extents):
+                    if chunk_lit and viirs_provider.has_lit_pixels(bounds):
+                        lit_blocks.append(block)
+                    else:
+                        bx0, bx1, by0, by1 = block
+                        db.commit_block(f"{max_zoom}/{bx0}-{bx1}/{by0}-{by1}", [])
+                        done_blocks += 1
+                if not lit_blocks:
                     dark_chunks += 1
                     continue
                 cw, cs = mercator_to_lonlat(c_bounds_3857[0], c_bounds_3857[1])
                 ce, cn = mercator_to_lonlat(c_bounds_3857[2], c_bounds_3857[3])
-                lit_chunks.append(((cw, cs, ce, cn), c_blocks))
+                lit_chunks.append(((cw, cs, ce, cn), lit_blocks))
 
             if dark_chunks:
                 print(
@@ -397,8 +461,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                             futures = [render_pool.submit(_worker_run_block, job) for job in jobs]
                             for fut in as_completed(futures):
                                 block_id, tiles = fut.result()
-                                db.put_tiles(tiles)
-                                db.mark_block_done(block_id)
+                                db.commit_block(block_id, tiles)
                                 written += len(tiles)
                                 done_blocks += 1
                                 if done_blocks == total_pending or done_blocks % 5 == 0:
@@ -425,8 +488,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                                     exposure=args.exposure,
                                     webp_quality=args.webp_quality,
                                 )
-                                db.put_tiles(tiles)
-                                db.mark_block_done(block_id)
+                                db.commit_block(block_id, tiles)
                                 written += len(tiles)
                                 done_blocks += 1
                                 if done_blocks == total_pending or done_blocks % 5 == 0:
@@ -458,8 +520,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                 futures = [pool.submit(_worker_run_block, job) for job in jobs]
                 for idx, fut in enumerate(as_completed(futures), 1):
                     block_id, tiles = fut.result()
-                    db.put_tiles(tiles)
-                    db.mark_block_done(block_id)
+                    db.commit_block(block_id, tiles)
                     written += len(tiles)
                     if idx == len(futures) or idx % 5 == 0:
                         print(
@@ -520,8 +581,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                         palette=args.palette,
                         webp_quality=args.webp_quality,
                     )
-                db.put_tiles(tiles)
-                db.mark_block_done(block_id)
+                db.commit_block(block_id, tiles)
                 written += len(tiles)
                 if idx == len(pending_blocks) or idx % 5 == 0:
                     print(
@@ -530,7 +590,9 @@ def cmd_build(args: argparse.Namespace) -> int:
                     )
 
         print(f"[nightlights-hd] Building pyramid overviews z{max_zoom - 1}..z{min_zoom}...")
-        zoom_counts = db.build_overviews(max_zoom, min_zoom, webp_quality=args.webp_quality)
+        zoom_counts = db.build_overviews(
+            max_zoom, min_zoom, webp_quality=args.webp_quality, output_path=output_path
+        )
         print("  Tile counts by zoom:", zoom_counts)
 
         if args.mode == "emitters":
@@ -578,14 +640,14 @@ def cmd_build(args: argparse.Namespace) -> int:
             f"[nightlights-hd] Wrote {output_path} ({summary['bytes'] / 1024 / 1024:.2f} MB, "
             f"{summary['addressed_tiles']} tiles) in {elapsed:.1f}s"
         )
-        if not args.keep_stage and stage_path.exists():
-            stage_path.unlink()
-            for suffix in ("-wal", "-shm"):
-                p = Path(str(stage_path) + suffix)
-                if p.exists():
-                    p.unlink()
+    except StageError as exc:
+        print(f"[nightlights-hd] {exc}", file=sys.stderr)
+        return 1
     finally:
         db.close()
+    if not args.keep_stage:
+        for suffix in ("", "-wal", "-shm"):
+            Path(str(stage_path) + suffix).unlink(missing_ok=True)
     return 0
 
 

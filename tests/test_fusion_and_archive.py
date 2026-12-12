@@ -2,13 +2,27 @@
 
 from __future__ import annotations
 
+import io
+import multiprocessing
+import os
+import sqlite3
+import time
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import duckdb
+import h5py
 import numpy as np
+import pytest
+import requests
 import shapely
 
+from nightlights_hd import cli
 from nightlights_hd.archive import (
+    StageError,
     TileStageDB,
     decode_tile_rgba,
     downsample_quad,
@@ -18,7 +32,13 @@ from nightlights_hd.archive import (
     read_pmtiles_tile,
 )
 from nightlights_hd.fusion import encode_rgba, fuse_nightlights
-from nightlights_hd.point_emitters import POI_EXACT_WEIGHTS, render_point_emitters
+from nightlights_hd.overture import OvertureFetcher
+from nightlights_hd.point_emitters import (
+    POI_EXACT_WEIGHTS,
+    _floodlight_strips,
+    _render_connection,
+    render_point_emitters,
+)
 from nightlights_hd.tiling import (
     ground_resolution_m,
     lonlat_to_mercator,
@@ -26,7 +46,7 @@ from nightlights_hd.tiling import (
     tile_range_for_bbox,
     worldcover_tile_ids_for_bbox,
 )
-from nightlights_hd.viirs import tonemap_radiance
+from nightlights_hd.viirs import Vnp46a4Provider, tonemap_radiance
 
 
 def test_tiling_math_san_francisco() -> None:
@@ -367,5 +387,250 @@ def test_viirs_noise_floor_and_has_lit_pixels_arctic_skip() -> None:
     assert vp.has_lit_pixels(arctic) is False
 
 
+def _granule_bytes(dataset=Vnp46a4Provider.DATASET_PATH):
+    buf = io.BytesIO()
+    with h5py.File(buf, "w") as h5:
+        h5.create_dataset(dataset, data=np.full((3, 3), 42, dtype=np.uint16))
+    return buf.getvalue()
 
 
+def _response(status, data=b"", **headers):
+    response = requests.Response()
+    response.status_code = status
+    response.url = "https://data.earthdata.nasa.gov/file.h5"
+    response.headers.update(headers)
+    response.raw = io.BytesIO(data)
+    return response
+
+
+def test_earthdata_redirect_auth_and_retries(tmp_path, monkeypatch):
+    vp = Vnp46a4Provider(cache_dir=tmp_path, token="test")
+    assert "Authorization" not in vp._session.headers
+    sleeps = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    # Capture actual prepared requests, including headers added by requests itself.
+    send = Mock(side_effect=[
+        _response(429, **{"Retry-After": "7"}),
+        _response(503),
+        _response(200, b'{"feed":{"entry":[]}}'),
+        requests.Timeout(),
+        _response(302, Location="/relative"),
+        _response(302, Location="https://urs.earthdata.nasa.gov/login"),
+        _response(302, Location="https://earthdata.nasa.gov.evil.example/"),
+        _response(302, Location="https://bucket.s3.amazonaws.com/a?next=earthdata.nasa.gov"),
+        _response(200, _granule_bytes()),
+    ])
+    monkeypatch.setattr(vp._session, "send", send)
+    assert vp._find_granule_url(1, 2) is None
+    dest = tmp_path / "a.h5"
+    vp._download_with_earthdata_auth("https://data.earthdata.nasa.gov/file.h5", dest)
+    requests_sent = [call.args[0] for call in send.call_args_list]
+    assert [r.headers.get("Authorization") for r in requests_sent] == ["Bearer test"] * 7 + [None] * 2
+    assert requests_sent[5].url == "https://data.earthdata.nasa.gov/relative"
+    assert sleeps[0] == 7 and 2 <= sleeps[1] <= 3 and 1 <= sleeps[2] <= 2
+    assert dest.is_file()
+
+
+@pytest.mark.parametrize("status, attempts", [(401, 1), (500, 4)])
+def test_earthdata_retry_bound(tmp_path, monkeypatch, status, attempts):
+    vp = Vnp46a4Provider(cache_dir=tmp_path, token="test")
+    send = Mock(side_effect=lambda *a, **kw: _response(status))
+    monkeypatch.setattr(vp._session, "send", send)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    with pytest.raises(requests.HTTPError):
+        vp._find_granule_url(1, 2)
+    assert send.call_count == attempts
+
+
+def test_granule_validation_and_interrupted_stream(tmp_path, monkeypatch):
+    vp = Vnp46a4Provider(cache_dir=tmp_path, token="test")
+    dest = tmp_path / "tile.h5"
+    url = "https://data.earthdata.nasa.gov/file.h5"
+    for data, error in [(b"not hdf5", OSError), (_granule_bytes("other"), KeyError)]:
+        monkeypatch.setattr(vp._session, "send", Mock(return_value=_response(200, data)))
+        with pytest.raises(error):
+            vp._download_with_earthdata_auth(url, dest)
+        assert not dest.exists() and not list(tmp_path.glob("*.part.*"))
+
+    def interrupted(chunk_size):
+        yield b"partial"
+        assert not dest.exists()
+        assert len(list(tmp_path.glob(f"tile.h5.part.{os.getpid()}.*"))) == 1
+        raise requests.ConnectionError("lost stream")
+
+    broken = _response(200)
+    broken.iter_content = interrupted
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    monkeypatch.setattr(vp._session, "send", Mock(side_effect=[broken, _response(200, _granule_bytes())]))
+    vp._download_with_earthdata_auth(url, dest)
+    assert dest.is_file() and not list(tmp_path.glob("*.part.*"))
+
+
+def _load_concurrent_granule(root):
+    vp = Vnp46a4Provider(cache_dir=root, token="test")
+    vp._tile_url_cache[1, 2] = "https://data.earthdata.nasa.gov/file.h5"
+
+    def download(*args, **kwargs):
+        with (root / "downloads").open("a") as log:
+            log.write("download\n")
+        time.sleep(0.1)  # Give the second process time to contend for the lock.
+        return _response(200, _granule_bytes())
+
+    vp._session.send = download
+    return float(vp._load_hv_tile(1, 2)[0].mean())
+
+
+def test_concurrent_granule_cache_and_lru(tmp_path):
+    ctx = multiprocessing.get_context("spawn")
+    barrier = ctx.Barrier(2, timeout=20)
+    with ProcessPoolExecutor(2, mp_context=ctx, initializer=barrier.wait) as pool:
+        assert list(pool.map(_load_concurrent_granule, [tmp_path, tmp_path])) == [42, 42]
+    assert (tmp_path / "downloads").read_text() == "download\n"
+    vp = Vnp46a4Provider(cache_dir=tmp_path, max_cached_tiles=2)
+    assert len(list(vp.cache_dir.glob("*.h5.lock"))) == 1
+    assert not list(vp.cache_dir.glob("*.part.*"))
+    for h in (2, 3):
+        (vp.cache_dir / f"VNP46A4_2025_h{h:02d}v02.h5").write_bytes(_granule_bytes())
+    for h in (1, 2, 1, 3):
+        vp._load_hv_tile(h, 2)
+    assert list(vp._tile_array_cache) == [(1, 2), (3, 2)]
+
+
+def test_overture_retries_only_failed_theme(tmp_path, monkeypatch):
+    fetcher = OvertureFetcher(cache_dir=tmp_path)
+    delays = []
+    monkeypatch.setattr(time, "sleep", delays.append)
+    calls = []
+
+    def fetch(sql):
+        path = Path(sql.split(") TO '")[1].split("'")[0])
+        path.write_bytes(b"partial")
+        calls.append(path)
+        if len(calls) in (2, 3):
+            raise duckdb.IOException("S3 temporarily unavailable")
+        path.write_bytes(b"complete")
+
+    monkeypatch.setattr(fetcher, "_connect", lambda: SimpleNamespace(execute=fetch))
+    result = fetcher.fetch_bbox((0, 0, 1, 1))
+    assert len(calls) == 7 and sum("buildings" in p.name for p in calls) == 1
+    assert len(delays) == 2 and delays[1] > delays[0]
+    assert result.places.read_bytes() == b"complete"
+    assert not list(fetcher.cache_dir.glob("*.part.*"))
+
+
+def test_stage_fingerprint_reset_and_atomic_commit(tmp_path):
+    path = tmp_path / "stage.sqlite"
+    fingerprint = {"mode": "emitters", "bbox": (1, 2, 3, 4), "year": 2025}
+    tile = (12, 2, 3, b"tile")
+    with closing(TileStageDB(path)) as db:
+        db.put_tiles([tile])
+        with pytest.raises(StageError, match="missing build fingerprint"):
+            db.prepare_build(fingerprint, resume=True)
+        db.prepare_build(fingerprint, resume=False)
+        assert db.con.execute("SELECT * FROM tiles").fetchall() == []
+        db.con.execute("""
+            CREATE TRIGGER fail_marker BEFORE INSERT ON completed_blocks
+            BEGIN SELECT RAISE(ABORT, 'marker failed'); END
+        """)
+        with pytest.raises(sqlite3.IntegrityError, match="marker failed"):
+            db.commit_block("a", [tile])
+        assert not db.is_block_done("a")
+        assert db.con.execute("SELECT * FROM tiles").fetchall() == []
+        db.con.execute("DROP TRIGGER fail_marker")
+        db.commit_block("a", [tile])
+    with closing(TileStageDB(path)) as db:
+        db.prepare_build(fingerprint, resume=True)
+        changed = dict(fingerprint, year=2024)
+        with pytest.raises(StageError, match="fingerprint mismatch.*year"):
+            db.prepare_build(changed, resume=True)
+        assert db.is_block_done("a")
+        assert db.con.execute("SELECT * FROM tiles").fetchall() == [tile]
+        db.prepare_build(changed, resume=False)
+        assert not db.is_block_done("a")
+        assert db.con.execute("SELECT * FROM tiles").fetchall() == []
+        db.prepare_build(changed, resume=True)
+
+
+def test_disk_guards_and_stale_overviews(tmp_path, monkeypatch):
+    output = tmp_path / "out.pmtiles"
+    output.write_bytes(b"previous")
+    with closing(TileStageDB(tmp_path / "stage.sqlite")) as db:
+        dark = encode_tile_png(np.zeros((256, 256, 4), dtype=np.uint8))
+        db.put_tiles([(2, 0, 0, dark), (1, 1, 1, b"stale"), (0, 0, 0, b"old")])
+        with monkeypatch.context() as m:
+            m.setattr("shutil.disk_usage", lambda _: SimpleNamespace(free=100))
+            with pytest.raises(StageError, match="overviews.*GB available.*GB required"):
+                db.build_overviews(2, 1)
+            assert db.con.execute("SELECT COUNT(*) FROM tiles").fetchone()[0] == 3
+            with pytest.raises(StageError, match="PMTiles export.*GB available.*GB required"):
+                db.export_pmtiles(output, (0, 0, 1, 1), 1, 2, {})
+            assert output.read_bytes() == b"previous"
+        assert db.build_overviews(2, 1) == {2: 1, 1: 0}
+        assert db.con.execute("SELECT z FROM tiles").fetchall() == [(2,)]
+
+
+@pytest.mark.parametrize("step,salt,jitter", [(72, 14, 0.60), (65, 16, 0.55)])
+def test_oversized_floodlight_grid_matches_across_north_south_blocks(step, salt, jitter):
+    # Each half alone exceeds both old cutoffs. Compare the shared padded strip.
+    geom = shapely.box(10, 59.8, 10.5, 60.2)
+    west, south = lonlat_to_mercator(10, 59.8)
+    east, north = lonlat_to_mercator(10.5, 60.2)
+    _, seam = lonlat_to_mercator(10, 60)
+    overlap = []
+    for lo, hi in [(south, seam + 2000), (seam - 2000, north)]:
+        strips = list(_floodlight_strips(geom, (west, lo, east, hi), step, salt, jitter))
+        assert sum(len(x) for x, _ in strips) > 40_000
+        assert all(len(x) <= 20_000 for x, _ in strips)
+        xy = np.concatenate([np.column_stack(strip) for strip in strips])
+        overlap.append(xy[np.abs(xy[:, 1] - seam) < 1900])
+    assert len(overlap[0]) > 1000
+    np.testing.assert_array_equal(*overlap)
+
+
+def test_worker_reuse_and_high_latitude_padding(tmp_path):
+    con = _render_connection(os.getpid())
+    assert _render_connection(os.getpid()) is con
+    assert con.execute("SELECT current_setting('threads')").fetchone()[0] == 2
+    config = (os.getpid(), "vnp46a4", 2025, "", None, tmp_path)
+    vp = cli._worker_viirs(*config)
+    assert cli._worker_viirs(*config) is vp
+    assert cli._worker_viirs(os.getpid(), "vnp46a4", 2024, "", None, tmp_path) is not vp
+    margins = [cli._emitter_extent(12, 0, 3, y, y + 3)[1] for y in (2048, 1200, 600, 0)]
+    assert margins == sorted(margins)
+    assert margins[0] == 96 < margins[-1] <= 168
+
+
+def test_chunk_filters_dark_blocks_before_render_and_resumes(tmp_path, monkeypatch):
+    vp = Mock()
+    vp.attribution.return_value = "test VIIRS"
+    vp.has_lit_pixels.side_effect = [True, False, True]  # chunk, west block, east block
+    monkeypatch.setattr(cli, "build_viirs_provider", lambda *args: vp)
+    fetch = Mock(return_value=SimpleNamespace(buildings=tmp_path / "x_buildings.parquet"))
+    monkeypatch.setattr(OvertureFetcher, "fetch_bbox", fetch)
+    tile = encode_tile_png(np.full((256, 256, 4), 255, dtype=np.uint8))
+    render = Mock(return_value=[(12, 2049, 2047, tile)])
+    monkeypatch.setattr(cli, "process_emitters_block", render)
+    args = [
+        "build", "--bbox=0.01,0.01,0.15,0.05", "--block-tiles", "1", "--min-zoom", "12",
+        "--cache-dir", str(tmp_path), "--resume", "--keep-stage", "-o", str(tmp_path / "test.pmtiles"),
+    ]
+    assert cli.main(args) == 0
+    assert cli.main(args) == 0
+    assert cli.main(args + ["--exposure", "2"]) == 1
+    assert vp.has_lit_pixels.call_count == 3
+    assert fetch.call_count == render.call_count == 1
+    assert render.call_args.kwargs["x0"] == 2049
+    with closing(TileStageDB(tmp_path / "test.stage.sqlite")) as db:
+        assert db.is_block_done("12/2048-2048/2047-2047")
+        assert db.is_block_done("12/2049-2049/2047-2047")
+
+
+def test_overview_preflight_reserves_both_pmtiles_copies(tmp_path, monkeypatch):
+    monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
+    # Room for one copy and SQLite overhead, insufficient for Writer's second copy.
+    monkeypatch.setattr("shutil.disk_usage", lambda _: SimpleNamespace(free=1_001_750_000))
+    with closing(TileStageDB(tmp_path / "stage.sqlite")) as db:
+        db.commit_block("a", [(2, 0, 0, bytes(1_000_000))])
+        with pytest.raises(StageError, match="overviews and export"):
+            db.build_overviews(2, 2, output_path=tmp_path / "out.pmtiles")
+        assert db.is_block_done("a")

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import random
+import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,6 +42,22 @@ class OvertureBlockCache:
     roads: Path
     landuse: Path
     infrastructure: Path | None = None
+
+
+def _copy_parquet(con: duckdb.DuckDBPyConnection, path: Path, query: str) -> None:
+    """Retry only the failed S3 theme, keeping previously published files."""
+    for attempt in range(4):
+        tmp = path.with_suffix(f".parquet.part.{uuid.uuid4().hex}")
+        try:
+            con.execute(f"COPY ({query}) TO '{tmp}' (FORMAT PARQUET)")
+            tmp.replace(path)
+            return
+        except (duckdb.IOException, ConnectionError, TimeoutError):
+            if attempt == 3:
+                raise
+        finally:
+            tmp.unlink(missing_ok=True)
+        time.sleep(2**attempt + random.uniform(0, 1))
 
 
 class OvertureFetcher:
@@ -112,10 +131,9 @@ class OvertureFetcher:
         s3 = f"s3://overturemaps-us-west-2/release/{self.release}"
 
         if not b_path.exists():
-            tmp = b_path.with_suffix(".parquet.part")
-            con.execute(
+            _copy_parquet(
+                con, b_path,
                 f"""
-                COPY (
                   SELECT
                     ST_X(ST_Centroid(geometry)) AS lon,
                     ST_Y(ST_Centroid(geometry)) AS lat,
@@ -126,16 +144,13 @@ class OvertureFetcher:
                   FROM read_parquet('{s3}/theme=buildings/type=building/*', hive_partitioning=1)
                   WHERE bbox.xmin <= {east} AND bbox.xmax >= {west}
                     AND bbox.ymin <= {north} AND bbox.ymax >= {south}
-                ) TO '{tmp}' (FORMAT PARQUET)
                 """
             )
-            tmp.replace(b_path)
 
         if not p_path.exists():
-            tmp = p_path.with_suffix(".parquet.part")
-            con.execute(
+            _copy_parquet(
+                con, p_path,
                 f"""
-                COPY (
                   SELECT
                     ST_X(geometry) AS lon,
                     ST_Y(geometry) AS lat,
@@ -145,17 +160,14 @@ class OvertureFetcher:
                   WHERE bbox.xmin <= {east} AND bbox.xmax >= {west}
                     AND bbox.ymin <= {north} AND bbox.ymax >= {south}
                     AND COALESCE(confidence, 0.5) >= 0.45
-                ) TO '{tmp}' (FORMAT PARQUET)
                 """
             )
-            tmp.replace(p_path)
 
         if not r_path.exists():
-            tmp = r_path.with_suffix(".parquet.part")
             cls_sql = ", ".join(f"'{c}'" for c in ROAD_CLASSES)
-            con.execute(
+            _copy_parquet(
+                con, r_path,
                 f"""
-                COPY (
                   WITH box AS MATERIALIZED (
                     SELECT
                       geometry,
@@ -204,16 +216,13 @@ class OvertureFetcher:
                     ),
                     FALSE
                   )
-                ) TO '{tmp}' (FORMAT PARQUET)
                 """
             )
-            tmp.replace(r_path)
 
         if not l_path.exists():
-            tmp = l_path.with_suffix(".parquet.part")
-            con.execute(
+            _copy_parquet(
+                con, l_path,
                 f"""
-                COPY (
                   SELECT
                     ST_AsWKB(geometry) AS wkb,
                     COALESCE(subtype, 'unknown') AS subtype,
@@ -226,17 +235,14 @@ class OvertureFetcher:
                   WHERE bbox.xmin <= {east} AND bbox.xmax >= {west}
                     AND bbox.ymin <= {north} AND bbox.ymax >= {south}
                     AND subtype IN ('commercial', 'industrial', 'transportation', 'developed')
-                ) TO '{tmp}' (FORMAT PARQUET)
                 """
             )
-            tmp.replace(l_path)
 
         if not i_path.exists():
-            tmp = i_path.with_suffix(".parquet.part")
             inf_sql = ", ".join(f"'{c}'" for c in INFRASTRUCTURE_CLASSES)
-            con.execute(
+            _copy_parquet(
+                con, i_path,
                 f"""
-                COPY (
                   SELECT
                     ST_AsWKB(geometry) AS wkb,
                     COALESCE(subtype, 'unknown') AS subtype,
@@ -250,9 +256,7 @@ class OvertureFetcher:
                   WHERE bbox.xmin <= {east} AND bbox.xmax >= {west}
                     AND bbox.ymin <= {north} AND bbox.ymax >= {south}
                     AND class IN ({inf_sql})
-                ) TO '{tmp}' (FORMAT PARQUET)
                 """
             )
-            tmp.replace(i_path)
 
         return OvertureBlockCache(b_path, p_path, r_path, l_path, i_path)

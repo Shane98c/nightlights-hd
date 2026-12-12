@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import fcntl
 import io
 import math
 import os
+import random
+import tempfile
+import time
 from abc import ABC, abstractmethod
+from collections import OrderedDict
+from collections.abc import Callable
+from email.utils import parsedate_to_datetime
 from pathlib import Path
+from typing import TypeVar
+from urllib.parse import urljoin, urlsplit
 
 import h5py
 import numpy as np
@@ -26,6 +35,24 @@ GIBS_NOAA21_TMPL = (
     "{date}/GoogleMapsCompatible_Level8/{z}/{y}/{x}.png"
 )
 CMR_SEARCH_URL = "https://cmr.earthdata.nasa.gov/search/granules.json"
+
+
+_T = TypeVar("_T")
+_Granule = tuple[np.ndarray, np.ndarray]
+
+
+def _retry_delay(attempt: int, retry_after: str | None) -> float:
+    delay = 2**attempt + random.uniform(0, 1)
+    if retry_after:
+        try:
+            seconds = int(retry_after)
+        except ValueError:
+            try:
+                seconds = parsedate_to_datetime(retry_after).timestamp() - time.time()
+            except (TypeError, ValueError, OverflowError):
+                seconds = 0
+        delay = max(delay, seconds)
+    return min(delay, 120.0)
 
 
 def viirs_noise_floor_nw(center_lat: float) -> float:
@@ -264,6 +291,7 @@ class Vnp46a4Provider(ViirsProvider):
         log_knee: float = 5.0,
         saturation_cap: float = 400.0,
         composite: str = "all_angle",
+        max_cached_tiles: int = 16,
     ) -> None:
         self.year = year
         self.token = token or os.environ.get("EARTHDATA_TOKEN")
@@ -277,10 +305,55 @@ class Vnp46a4Provider(ViirsProvider):
         self.cache_dir = (cache_dir or Path("cache")) / "vnp46a4" / str(year)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._session = requests.Session()
-        if self.token:
-            self._session.headers["Authorization"] = f"Bearer {self.token}"
+        self._session.auth = self._authorize
+        if max_cached_tiles < 0:
+            raise ValueError("max_cached_tiles must be nonnegative")
+        self.max_cached_tiles = max_cached_tiles
         self._tile_url_cache: dict[tuple[int, int], str | None] = {}
-        self._tile_array_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray] | None] = {}
+        self._tile_array_cache: OrderedDict[tuple[int, int], _Granule | None] = OrderedDict()
+
+    def _authorize(self, request: requests.PreparedRequest) -> requests.PreparedRequest:
+        """Apply auth to the parsed destination of each hop, including CMR."""
+        url = urlsplit(request.url)
+        host = url.hostname or ""
+        request.headers.pop("Authorization", None)
+        if self.token and url.scheme == "https" and (
+            host.endswith(".nasa.gov") or host == "n5eil01u.ecs.nsidc.org"
+        ):
+            request.headers["Authorization"] = f"Bearer {self.token}"
+        return request
+
+    def _get(
+        self, url: str, consume: Callable[[requests.Response], _T], *,
+        params: dict | None = None, timeout: int = 60,
+    ) -> _T:
+        # Retry the whole transfer, including failures while reading a streamed body.
+        attempt = 0
+        while True:
+            cur = url
+            retry_after = None
+            try:
+                for hop in range(8):
+                    with self._session.get(
+                        cur, params=params if hop == 0 else None, allow_redirects=False,
+                        stream=True, timeout=timeout,
+                    ) as response:
+                        if response.is_redirect:
+                            cur = urljoin(response.url, response.headers["Location"])
+                            continue
+                        response.raise_for_status()
+                        return consume(response)
+                raise requests.TooManyRedirects("Too many Earthdata redirects")
+            except requests.HTTPError as exc:
+                status = exc.response.status_code
+                if attempt == 3 or not (status == 429 or 500 <= status < 600):
+                    raise
+                retry_after = exc.response.headers.get("Retry-After")
+            except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError):
+                if attempt == 3:
+                    raise
+            time.sleep(_retry_delay(attempt, retry_after))
+            attempt += 1
 
     def attribution(self) -> str:
         return f"NASA Black Marble VNP46A4 Collection 2.0 ({self.year})"
@@ -305,9 +378,8 @@ class Vnp46a4Provider(ViirsProvider):
             "point": f"{cx},{cy}",
             "page_size": 20,
         }
-        resp = self._session.get(CMR_SEARCH_URL, params=params, timeout=20)
-        resp.raise_for_status()
-        entries = resp.json().get("feed", {}).get("entry", [])
+        result = self._get(CMR_SEARCH_URL, lambda r: r.json(), params=params, timeout=20)
+        entries = result.get("feed", {}).get("entry", [])
         tag = f"h{h:02d}v{v:02d}"
         year_tag = f".A{self.year}001.{tag}."
         url: str | None = None
@@ -331,54 +403,63 @@ class Vnp46a4Provider(ViirsProvider):
         self._tile_url_cache[key] = url
         return url
 
-    def _download_with_earthdata_auth(self, url: str, dest: Path) -> None:
-        """Download from NASA Earthdata Cloud preserving Bearer auth across NASA redirects."""
-        headers = {"Authorization": f"Bearer {self.token}"}
-        cur = url
-        for _ in range(8):
-            r = self._session.get(cur, headers=headers, allow_redirects=False, stream=True, timeout=60)
-            if r.status_code in (301, 302, 303, 307, 308) and "Location" in r.headers:
-                nxt = r.headers["Location"]
-                r.close()
-                # Preserve Bearer token only on Earthdata/NASA hosts; S3 presigned URLs reject it
-                if "earthdata.nasa.gov" in nxt or "earthdatacloud.nasa.gov" in nxt:
-                    headers = {"Authorization": f"Bearer {self.token}"}
-                else:
-                    headers = {}
-                cur = nxt
-                continue
-            r.raise_for_status()
-            tmp = dest.with_suffix(".h5.part")
-            with tmp.open("wb") as f:
-                for chunk in r.iter_content(chunk_size=1024 * 1024):
-                    f.write(chunk)
-            r.close()
-            tmp.replace(dest)
-            return
-        raise RuntimeError(f"Too many redirects downloading {url}")
+    def _download_with_earthdata_auth(self, url: str, dest: Path) -> _Granule:
+        """Publish only after the selected composite has been read successfully."""
 
-    def _load_hv_tile(self, h: int, v: int) -> tuple[np.ndarray, np.ndarray] | None:
+        def download(response: requests.Response) -> _Granule:
+            stream = tempfile.NamedTemporaryFile(
+                dir=dest.parent, prefix=f"{dest.name}.part.{os.getpid()}.", delete=False
+            )
+            tmp = Path(stream.name)
+            try:
+                with stream:
+                    for chunk in response.iter_content(chunk_size=1024 * 1024):
+                        stream.write(chunk)
+                decoded = self._read_granule(tmp)
+                tmp.replace(dest)
+                return decoded
+            finally:
+                tmp.unlink(missing_ok=True)
+
+        return self._get(url, download)
+
+    def _load_hv_tile(self, h: int, v: int) -> _Granule | None:
         key = (h, v)
-        if key in self._tile_array_cache:
-            return self._tile_array_cache[key]
+        cache = self._tile_array_cache
+        if key in cache:
+            cache.move_to_end(key)
+            return cache[key]
 
-        tag = f"h{h:02d}v{v:02d}"
-        local = self.cache_dir / f"VNP46A4_{self.year}_{tag}.h5"
-        if not local.exists():
-            url = self._find_granule_url(h, v)
-            if not url:
-                self._tile_array_cache[key] = None
-                return None
-            if not self.token:
-                raise RuntimeError(
-                    "VNP46A4 download requires EARTHDATA_TOKEN environment variable "
-                    "(free bearer token from https://urs.earthdata.nasa.gov/). "
-                    "For zero-auth testing, pass --viirs-source gibs."
-                )
-            self._download_with_earthdata_auth(url, local)
+        local = self.cache_dir / f"VNP46A4_{self.year}_h{h:02d}v{v:02d}.h5"
+        if local.exists():
+            tile = self._read_granule(local)
+        else:
+            # Keep the lock inode stable. Another process may have published while we waited.
+            with local.with_suffix(".h5.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if local.exists():
+                    tile = self._read_granule(local)
+                elif url := self._find_granule_url(h, v):
+                    if not self.token:
+                        raise RuntimeError(
+                            "VNP46A4 download requires EARTHDATA_TOKEN environment variable "
+                            "(free bearer token from https://urs.earthdata.nasa.gov/). "
+                            "For zero-auth testing, pass --viirs-source gibs."
+                        )
+                    tile = self._download_with_earthdata_auth(url, local)
+                else:
+                    tile = None
 
+        cache[key] = tile
+        if len(cache) > self.max_cached_tiles:
+            cache.popitem(last=False)
+        return tile
+
+    def _read_granule(self, local: Path) -> _Granule:
         with h5py.File(local, "r") as hf:
             ds = hf[self.dataset_path]
+            if not isinstance(ds, h5py.Dataset) or ds.ndim != 2 or not ds.size:
+                raise ValueError(f"Invalid VNP46A4 dataset {self.dataset_path} in {local}")
             raw = ds[:].astype(np.float32)
             fill = ds.attrs.get("_FillValue", 65535.0)
             if isinstance(fill, np.ndarray):
@@ -391,7 +472,6 @@ class Vnp46a4Provider(ViirsProvider):
                 offset = float(offset.flat[0])
             valid = (raw != fill) & np.isfinite(raw) & (raw >= 0) & (raw < 60000.0)
             arr = np.where(valid, raw * scale + offset, 0.0).astype(np.float32)
-        self._tile_array_cache[key] = (arr, valid)
         return arr, valid
 
     def has_lit_pixels(
@@ -424,7 +504,7 @@ class Vnp46a4Provider(ViirsProvider):
                 if r1 > r0 and c1 > c0:
                     sub = arr[r0:r1, c0:c1]
                     sub_v = valid[r0:r1, c0:c1]
-                    if np.any(sub_v) and float(sub[sub_v].max()) >= min_radiance_nw:
+                    if float(sub.max(where=sub_v, initial=-np.inf)) >= min_radiance_nw:
                         return True
         return False
 
