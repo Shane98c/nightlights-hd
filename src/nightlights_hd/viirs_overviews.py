@@ -55,12 +55,12 @@ VIIRS_BLEND_TOES_NW: dict[int, float] = {
 }
 
 # Single constant physical radiance-to-display curve evaluated ONCE per zoom on conserved
-# area-weighted excess radiance (nW/cm^2/sr). Calibrated against NASA GIBS across z0-z6
-# so bright area ratio stays ~0.8-1.5x at every zoom with zero exposure jump.
-DEFAULT_VIIRS_KNEE_NW = 1.4
-DEFAULT_VIIRS_SAT_NW = 80.0
-DEFAULT_VIIRS_GAMMA = 1.08
-DEFAULT_VIIRS_TOE_NW = 0.02
+# area-weighted excess radiance (nW/cm^2/sr). Calibrated against NASA GIBS & NOAA-21
+# across z0-z6 so metros and small rural towns both stay legible with zero exposure jump.
+DEFAULT_VIIRS_KNEE_NW = 0.45
+DEFAULT_VIIRS_SAT_NW = 105.0
+DEFAULT_VIIRS_GAMMA = 1.05
+DEFAULT_VIIRS_TOE_NW = 0.015
 NATIVE_NOISE_MARGIN_NW = 0.10
 
 
@@ -341,10 +341,14 @@ def build_viirs_low_zoom_overviews(
     )
     lit_z8: set[tuple[int, int]] = set(staged_z8)
     for ty in range(z8_ymin, z8_ymax + 1):
+        _, miny, _, maxy = tile_bounds_mercator(8, 0, ty)
+        _, s_lat = mercator_to_lonlat(0.0, miny)
+        _, n_lat = mercator_to_lonlat(0.0, maxy)
+        min_rad = viirs_noise_floor_nw(0.5 * (s_lat + n_lat)) + NATIVE_NOISE_MARGIN_NW + 0.02
         for tx in range(z8_xmin, z8_xmax + 1):
             if (tx, ty) in lit_z8:
                 continue
-            if viirs_provider.has_lit_pixels(tile_bounds_mercator(8, tx, ty)):
+            if viirs_provider.has_lit_pixels(tile_bounds_mercator(8, tx, ty), min_radiance_nw=min_rad):
                 lit_z8.add((tx, ty))
 
     # 2. Smooth z9 transition (22% display VIIRS with 2.5 nW PSF-haze toe, zero ocean halo).
