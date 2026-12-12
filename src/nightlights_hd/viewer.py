@@ -339,7 +339,7 @@ map.on("load", () => {{
     const sid = "iss-src-" + sc.id;
     map.addSource(sid, {{
       type: "image",
-      url: window.location.origin + "/iss/" + sc.file,
+      url: window.location.origin + "/iss/" + sc.file + "?v=2",
       coordinates: sc.coordinates,
     }});
     map.addLayer(
@@ -486,7 +486,7 @@ def serve_pmtiles(
                     self.send_header("Content-Type", "image/webp")
                     self.send_header("Content-Length", str(len(blob)))
                     self.send_header("Access-Control-Allow-Origin", "*")
-                    self.send_header("Cache-Control", "public, max-age=3600")
+                    self.send_header("Cache-Control", "no-store")
                     self.end_headers()
                     if not head_only:
                         self.wfile.write(blob)

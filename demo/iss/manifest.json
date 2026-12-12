@@ -2,7 +2,7 @@
   {
     "id": "las_vegas",
     "name": "Las Vegas",
-    "iss_id": "ISS034-E-31419",
+    "iss_id": "ISS034-E-31419 (2013)",
     "file": "las_vegas.webp",
     "center": [
       -115.16,
@@ -31,7 +31,7 @@
   {
     "id": "sf_bay",
     "name": "SF Bay",
-    "iss_id": "ISS030-E-172760",
+    "iss_id": "ISS030-E-172760 (2012)",
     "file": "sf_bay.webp",
     "center": [
       -122.28,
@@ -58,67 +58,9 @@
     ]
   },
   {
-    "id": "dallas",
-    "name": "Dallas",
-    "iss_id": "ISS027-E-13817",
-    "file": "dallas.webp",
-    "center": [
-      -96.88,
-      32.84
-    ],
-    "zoom": 10.0,
-    "coordinates": [
-      [
-        -97.997813,
-        33.311364
-      ],
-      [
-        -95.955309,
-        33.311364
-      ],
-      [
-        -95.955309,
-        32.37366
-      ],
-      [
-        -97.997813,
-        32.37366
-      ]
-    ]
-  },
-  {
-    "id": "fargo",
-    "name": "Fargo",
-    "iss_id": "ISS030-E-172879",
-    "file": "fargo.webp",
-    "center": [
-      -96.8,
-      46.87
-    ],
-    "zoom": 10.6,
-    "coordinates": [
-      [
-        -98.217426,
-        47.78342
-      ],
-      [
-        -95.433809,
-        47.78342
-      ],
-      [
-        -95.433809,
-        46.010178
-      ],
-      [
-        -98.217426,
-        46.010178
-      ]
-    ]
-  },
-  {
     "id": "paris",
     "name": "Paris",
-    "iss_id": "ISS030-E-217775",
+    "iss_id": "ISS030-E-217775 (2012)",
     "file": "paris.webp",
     "center": [
       2.35,
@@ -147,7 +89,7 @@
   {
     "id": "madrid",
     "name": "Madrid",
-    "iss_id": "ISS030-E-258862",
+    "iss_id": "ISS030-E-258862 (2012)",
     "file": "madrid.webp",
     "center": [
       -3.7,
@@ -174,38 +116,9 @@
     ]
   },
   {
-    "id": "prague",
-    "name": "Prague",
-    "iss_id": "ISS030-E-224763",
-    "file": "prague.webp",
-    "center": [
-      14.44,
-      50.08
-    ],
-    "zoom": 10.9,
-    "coordinates": [
-      [
-        14.162844,
-        50.257163
-      ],
-      [
-        14.789721,
-        50.257163
-      ],
-      [
-        14.789721,
-        49.922867
-      ],
-      [
-        14.162844,
-        49.922867
-      ]
-    ]
-  },
-  {
     "id": "johannesburg",
     "name": "Johannesburg",
-    "iss_id": "ISS030-E-172449",
+    "iss_id": "ISS030-E-172449 (2012)",
     "file": "johannesburg.webp",
     "center": [
       28.05,
