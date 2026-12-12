@@ -742,7 +742,7 @@ def test_viirs_overviews_conserve_area_weighted_radiance_and_hierarchy(tmp_path:
 
 
 def test_viewer_html_embeds_bounds_and_comparison_layers() -> None:
-    from nightlights_hd.viewer import _build_viewer_html
+    from nightlights_hd.viewer import _build_viewer_html, _default_iss_dir, _load_iss_overlays
 
     header = {
         "min_lon_e7": int(-124.6 * 1e7),
@@ -752,10 +752,16 @@ def test_viewer_html_embeds_bounds_and_comparison_layers() -> None:
         "min_zoom": 0,
         "max_zoom": 12,
     }
-    html_text = _build_viewer_html("california-vnp2025-z12.pmtiles", header, "2026-12-10").decode()
+    iss_overlays = _load_iss_overlays(_default_iss_dir(), (-124.6, 32.4, -114.0, 42.1))
+    assert {item["id"] for item in iss_overlays} == {"las_vegas", "sf_bay"}
+
+    html_text = _build_viewer_html(
+        "california-vnp2025-z12.pmtiles", header, "2026-12-10", iss_overlays
+    ).decode()
     assert "california-vnp2025-z12.pmtiles" in html_text
-    assert "SF Bay" in html_text
+    assert "LA Basin" in html_text
     assert "Tokyo" not in html_text
+    assert "ISS034-E-31419" in html_text
     assert "VIIRS_NOAA21_GapFilled_BRDF_Corrected_DayNightBand_Radiance" in html_text
 
 
