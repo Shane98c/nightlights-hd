@@ -484,7 +484,10 @@ class Vnp46a4Provider(ViirsProvider):
         west, south = mercator_to_lonlat(minx, miny)
         east, north = mercator_to_lonlat(maxx, maxy)
         if min_radiance_nw is None:
-            min_radiance_nw = viirs_noise_floor_nw(0.5 * (south + north)) + 0.30
+            # Conservative minimum noise floor across [south, north] so a coarse chunk
+            # screen never skips a lower-latitude lit block inside the chunk.
+            min_abs_lat = 0.0 if (south <= 0.0 <= north) else min(abs(south), abs(north))
+            min_radiance_nw = viirs_noise_floor_nw(min_abs_lat) + 0.30
         h0 = max(0, min(35, int(math.floor((west + 180.0) / 10.0))))
         h1 = max(0, min(35, int(math.floor((east - 1e-9 + 180.0) / 10.0))))
         v0 = max(0, min(17, int(math.floor((90.0 - north) / 10.0))))

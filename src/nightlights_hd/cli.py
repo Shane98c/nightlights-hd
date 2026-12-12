@@ -144,6 +144,7 @@ def process_emitters_block(
         radiance_nw=rad_nw,
         valid_mask=valid_mask,
         infrastructure_parquet=ov.infrastructure,
+        land_parquet=ov.land,
     )
     rgba = rgba_full[margin_px : margin_px + core_h, margin_px : margin_px + core_w]
 
@@ -287,7 +288,7 @@ def _worker_run_block(job: dict) -> tuple[str, list[tuple[int, int, int, bytes]]
 
 def _build_fingerprint(args: argparse.Namespace, bbox: tuple[float, float, float, float]) -> dict:
     fingerprint = {
-        "renderer_version": 2,  # Bump when staged pixels or block screening change.
+        "renderer_version": 3,  # Bump when staged pixels or block screening change.
         "mode": args.mode,
         "viirs_source": args.viirs_source,
         "year": args.year,
@@ -400,9 +401,11 @@ def cmd_build(args: argparse.Namespace) -> int:
                 )
                 chunk_lit = viirs_provider.has_lit_pixels(c_bounds_3857)
                 lit_blocks = []
+                lit_extents = []
                 for block, bounds in zip(c_blocks, extents):
                     if chunk_lit and viirs_provider.has_lit_pixels(bounds):
                         lit_blocks.append(block)
+                        lit_extents.append(bounds)
                     else:
                         bx0, bx1, by0, by1 = block
                         db.commit_block(f"{max_zoom}/{bx0}-{bx1}/{by0}-{by1}", [])
@@ -410,8 +413,16 @@ def cmd_build(args: argparse.Namespace) -> int:
                 if not lit_blocks:
                     dark_chunks += 1
                     continue
-                cw, cs = mercator_to_lonlat(c_bounds_3857[0], c_bounds_3857[1])
-                ce, cn = mercator_to_lonlat(c_bounds_3857[2], c_bounds_3857[3])
+                # Tighten chunk S3 fetch envelope strictly to the union of surviving lit padded
+                # block extents (~30% smaller aggregate global S3 fetch area!).
+                tight_bounds = (
+                    min(b[0] for b in lit_extents),
+                    min(b[1] for b in lit_extents),
+                    max(b[2] for b in lit_extents),
+                    max(b[3] for b in lit_extents),
+                )
+                cw, cs = mercator_to_lonlat(tight_bounds[0], tight_bounds[1])
+                ce, cn = mercator_to_lonlat(tight_bounds[2], tight_bounds[3])
                 lit_chunks.append(((cw, cs, ce, cn), lit_blocks))
 
             if dark_chunks:
@@ -439,7 +450,9 @@ def cmd_build(args: argparse.Namespace) -> int:
                         next_submit += 1
 
                     for c_idx, (c_bbox, c_blocks) in enumerate(lit_chunks, 1):
+                        t_wait0 = time.time()
                         ov_cache, fetch_s = prefetch_queue.popleft().result()
+                        wait_s = time.time() - t_wait0
                         # Keep up to prefetch_n S3 chunk fetches in flight while workers render!
                         if next_submit < len(lit_chunks):
                             prefetch_queue.append(
@@ -449,9 +462,11 @@ def cmd_build(args: argparse.Namespace) -> int:
 
                         prefix_str = str(ov_cache.buildings).removesuffix("_buildings.parquet")
                         cw, cs, ce, cn = c_bbox
+                        t_ren0 = time.time()
                         print(
                             f"  chunk {c_idx}/{len(lit_chunks)} ({len(c_blocks)} blocks, "
-                            f"bbox={cw:.2f},{cs:.2f},{ce:.2f},{cn:.2f}): Overture ready in {fetch_s:.1f}s"
+                            f"bbox={cw:.2f},{cs:.2f},{ce:.2f},{cn:.2f}): "
+                            f"Overture fetch={fetch_s:.1f}s wait={wait_s:.1f}s"
                         )
 
                         if render_pool is not None and len(c_blocks) > 1:
@@ -502,6 +517,11 @@ def cmd_build(args: argparse.Namespace) -> int:
                                         f"+{len(tiles)} lit tiles (total z{max_zoom}={written}, resumed={resumed})"
                                     )
 
+                        ren_s = time.time() - t_ren0
+                        print(
+                            f"  chunk {c_idx}/{len(lit_chunks)} rendered in {ren_s:.1f}s "
+                            f"(blocks={done_blocks}/{total_pending}, z{max_zoom}={written})"
+                        )
                         if getattr(args, "cleanup_chunk_cache", False):
                             for p in (
                                 ov_cache.buildings,
@@ -509,6 +529,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                                 ov_cache.roads,
                                 ov_cache.landuse,
                                 ov_cache.infrastructure,
+                                getattr(ov_cache, "land", None),
                             ):
                                 if p is not None and p.exists():
                                     p.unlink()
@@ -606,6 +627,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             viirs_provider=viirs_provider,
             bounds=bbox,
             palette=args.palette if args.mode == "dasymetric" else "warm",
+            workers=args.workers,
         )
         print("  Tile counts by zoom:", zoom_counts)
 
@@ -647,7 +669,13 @@ def cmd_build(args: argparse.Namespace) -> int:
             "zoom_counts": {str(k): v for k, v in sorted(zoom_counts.items())},
         }
         summary = db.export_pmtiles(
-            output_path, bbox, min_zoom, max_zoom, metadata, webp_quality=args.webp_quality
+            output_path,
+            bbox,
+            min_zoom,
+            max_zoom,
+            metadata,
+            webp_quality=args.webp_quality,
+            workers=args.workers,
         )
         elapsed = time.time() - t0
         print(

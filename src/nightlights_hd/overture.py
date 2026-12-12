@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import random
+import sys
 import threading
 import time
 import uuid
@@ -35,7 +36,15 @@ INFRASTRUCTURE_CLASSES = (
     "quay",
     "storage_tank",
     "parking",
-    "platform",
+)
+
+LANDUSE_CLASSES = (
+    "port",
+    "harbour",
+    "terminal",
+    "industrial",
+    "works",
+    "railway",
 )
 
 
@@ -46,6 +55,7 @@ class OvertureBlockCache:
     roads: Path
     landuse: Path
     infrastructure: Path | None = None
+    land: Path | None = None
 
 
 def _copy_parquet(con: duckdb.DuckDBPyConnection, path: Path, query: str) -> None:
@@ -133,13 +143,18 @@ class OvertureFetcher:
             p = self.prebuilt_prefix
             r_v2 = Path(f"{p}_roads_v2.parquet")
             r_path = r_v2 if r_v2.exists() else Path(f"{p}_roads.parquet")
-            i_path = Path(f"{p}_infrastructure.parquet")
+            l_v2 = Path(f"{p}_landuse_v2.parquet")
+            l_path = l_v2 if l_v2.exists() else Path(f"{p}_landuse.parquet")
+            i_v2 = Path(f"{p}_infrastructure_v2.parquet")
+            i_path = i_v2 if i_v2.exists() else Path(f"{p}_infrastructure.parquet")
+            land_path = Path(f"{p}_land.parquet")
             return OvertureBlockCache(
                 buildings=Path(f"{p}_buildings.parquet"),
                 places=Path(f"{p}_places.parquet"),
                 roads=r_path,
-                landuse=Path(f"{p}_landuse.parquet"),
+                landuse=l_path,
                 infrastructure=i_path if i_path.exists() else None,
+                land=land_path if land_path.exists() else None,
             )
 
         west, south, east, north = bbox
@@ -149,8 +164,9 @@ class OvertureFetcher:
         b_path = self.cache_dir / f"{key}_buildings.parquet"
         p_path = self.cache_dir / f"{key}_places.parquet"
         r_path = self.cache_dir / f"{key}_roads_v2.parquet"
-        l_path = self.cache_dir / f"{key}_landuse.parquet"
-        i_path = self.cache_dir / f"{key}_infrastructure.parquet"
+        l_path = self.cache_dir / f"{key}_landuse_v2.parquet"
+        i_path = self.cache_dir / f"{key}_infrastructure_v2.parquet"
+        land_path = self.cache_dir / f"{key}_land.parquet"
 
         if (
             b_path.exists()
@@ -158,8 +174,9 @@ class OvertureFetcher:
             and r_path.exists()
             and l_path.exists()
             and i_path.exists()
+            and land_path.exists()
         ):
-            return OvertureBlockCache(b_path, p_path, r_path, l_path, i_path)
+            return OvertureBlockCache(b_path, p_path, r_path, l_path, i_path, land_path)
 
         con = self._connect()
         s3 = f"s3://overturemaps-us-west-2/release/{self.release}"
@@ -254,6 +271,7 @@ class OvertureFetcher:
             )
 
         if not l_path.exists():
+            lu_cls_sql = ", ".join(f"'{c}'" for c in LANDUSE_CLASSES)
             _copy_parquet(
                 con, l_path,
                 f"""
@@ -269,28 +287,134 @@ class OvertureFetcher:
                   WHERE bbox.xmin <= {east} AND bbox.xmax >= {west}
                     AND bbox.ymin <= {north} AND bbox.ymax >= {south}
                     AND subtype IN ('commercial', 'industrial', 'transportation', 'developed')
+                    AND class IN ({lu_cls_sql})
                 """
             )
 
         if not i_path.exists():
+            # Extend pier/quay fetch to the union envelope of industrial/works polygons
+            # already cached in l_path (+0.006 deg, capped at 0.5 deg outside bbox) so
+            # large waterfront ports straddling chunk boundaries see identical piers in
+            # every chunk (zero cross-chunk seams).
+            pwest, psouth, peast, pnorth = west, south, east, north
+            try:
+                res = con.execute(
+                    f"""
+                    SELECT MIN(xmin), MIN(ymin), MAX(xmax), MAX(ymax)
+                    FROM read_parquet('{l_path}')
+                    WHERE lclass IN ('industrial', 'works')
+                    """
+                )
+                row = res.fetchone() if hasattr(res, "fetchone") else None
+                if row and all(v is not None for v in row):
+                    pad = 0.006
+                    pwest = max(west - 0.5, min(west, float(row[0]) - pad))
+                    psouth = max(south - 0.5, min(south, float(row[1]) - pad))
+                    peast = min(east + 0.5, max(east, float(row[2]) + pad))
+                    pnorth = min(north + 0.5, max(north, float(row[3]) + pad))
+            except Exception as exc:
+                if l_path.exists() and l_path.stat().st_size > 128:
+                    print(
+                        f"  [overture] pier-envelope read failed for bbox={bbox}: {exc}",
+                        file=sys.stderr,
+                    )
+
             inf_sql = ", ".join(f"'{c}'" for c in INFRASTRUCTURE_CLASSES)
+            if (pwest, psouth, peast, pnorth) != (west, south, east, north):
+                # Keep a single top-level AND bounding-box predicate so DuckDB pushes down
+                # Parquet file/row-group min-max pruning cleanly on S3!
+                where_sql = f"""
+                  bbox.xmin <= {peast} AND bbox.xmax >= {pwest}
+                  AND bbox.ymin <= {pnorth} AND bbox.ymax >= {psouth}
+                  AND class IN ({inf_sql})
+                  AND (
+                    class IN ('pier', 'quay')
+                    OR (
+                      bbox.xmin <= {east} AND bbox.xmax >= {west}
+                      AND bbox.ymin <= {north} AND bbox.ymax >= {south}
+                    )
+                  )
+                """
+            else:
+                where_sql = f"""
+                  bbox.xmin <= {east} AND bbox.xmax >= {west}
+                  AND bbox.ymin <= {north} AND bbox.ymax >= {south}
+                  AND class IN ({inf_sql})
+                """
             _copy_parquet(
                 con, i_path,
                 f"""
                   SELECT
                     ST_AsWKB(geometry) AS wkb,
-                    COALESCE(subtype, 'unknown') AS subtype,
                     COALESCE(class, 'unknown') AS iclass,
-                    ST_GeometryType(geometry) AS gtype,
                     bbox.xmin AS xmin,
                     bbox.ymin AS ymin,
                     bbox.xmax AS xmax,
                     bbox.ymax AS ymax
                   FROM read_parquet('{s3}/theme=base/type=infrastructure/*', hive_partitioning=1)
-                  WHERE bbox.xmin <= {east} AND bbox.xmax >= {west}
-                    AND bbox.ymin <= {north} AND bbox.ymax >= {south}
-                    AND class IN ({inf_sql})
+                  WHERE {where_sql}
                 """
             )
 
-        return OvertureBlockCache(b_path, p_path, r_path, l_path, i_path)
+        if not land_path.exists():
+            # Only fetch Overture coastline land polygons from S3 if this chunk actually
+            # contains an explicit port/harbour/terminal/railway yard or an industrial/works
+            # polygon near a pier/quay; otherwise write an empty 0-row schema-valid file.
+            needs_land = True
+            try:
+                res = con.execute(
+                    f"""
+                    SELECT
+                      EXISTS (
+                        SELECT 1 FROM read_parquet('{l_path}')
+                        WHERE lclass IN ('port', 'harbour', 'terminal', 'railway')
+                      )
+                      OR EXISTS (
+                        SELECT 1
+                        FROM read_parquet('{l_path}') AS lu
+                        JOIN read_parquet('{i_path}') AS inf
+                          ON inf.iclass IN ('pier', 'quay')
+                         AND lu.xmin <= inf.xmax + 0.006 AND lu.xmax >= inf.xmin - 0.006
+                         AND lu.ymin <= inf.ymax + 0.006 AND lu.ymax >= inf.ymin - 0.006
+                        WHERE lu.lclass IN ('industrial', 'works')
+                      )
+                    """
+                )
+                row = res.fetchone() if hasattr(res, "fetchone") else None
+                if row is not None and row[0] is not None:
+                    needs_land = bool(row[0])
+            except Exception:
+                needs_land = True
+
+            if needs_land:
+                _copy_parquet(
+                    con, land_path,
+                    f"""
+                      SELECT
+                        ST_AsWKB(geometry) AS wkb,
+                        bbox.xmin AS xmin,
+                        bbox.ymin AS ymin,
+                        bbox.xmax AS xmax,
+                        bbox.ymax AS ymax
+                      FROM read_parquet('{s3}/theme=base/type=land/*', hive_partitioning=1)
+                      WHERE bbox.xmin <= {east} AND bbox.xmax >= {west}
+                        AND bbox.ymin <= {north} AND bbox.ymax >= {south}
+                        AND subtype = 'land'
+                        AND ST_GeometryType(geometry) IN ('POLYGON', 'MULTIPOLYGON')
+                    """
+                )
+            else:
+                _copy_parquet(
+                    con, land_path,
+                    """
+                      SELECT
+                        ''::BLOB AS wkb,
+                        0.0::DOUBLE AS xmin,
+                        0.0::DOUBLE AS ymin,
+                        0.0::DOUBLE AS xmax,
+                        0.0::DOUBLE AS ymax
+                      WHERE FALSE
+                    """
+                )
+
+        return OvertureBlockCache(b_path, p_path, r_path, l_path, i_path, land_path)

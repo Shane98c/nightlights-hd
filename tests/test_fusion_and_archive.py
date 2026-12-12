@@ -521,7 +521,7 @@ def test_overture_retries_only_failed_theme(tmp_path, monkeypatch):
 
     monkeypatch.setattr(fetcher, "_connect", lambda: SimpleNamespace(execute=fetch))
     result = fetcher.fetch_bbox((0, 0, 1, 1))
-    assert len(calls) == 7 and sum("buildings" in p.name for p in calls) == 1
+    assert len(calls) == 8 and sum("buildings" in p.name for p in calls) == 1
     assert len(delays) == 2 and delays[1] > delays[0]
     assert result.places.read_bytes() == b"complete"
     assert not list(fetcher.cache_dir.glob("*.part.*"))
@@ -843,3 +843,237 @@ def test_overture_fetcher_thread_local_connections_and_parallel_prefetch(
     assert cli.main(args) == 0
     assert len(created_files) == 10
     assert all(not p.exists() for p in created_files)
+
+
+def test_inland_industrial_excluded_while_edge_pier_port_lit_and_block_invariant(
+    tmp_path: Path,
+) -> None:
+    """Inland industrial polygons stay dark, edge-pier container yards light up across their
+    entire footprint (Port Newark / Jebel Ali pattern), isolated gas flares stay compact,
+    and rendering across a north-south block seam is layout-invariant."""
+    from nightlights_hd.point_emitters import render_point_emitters
+
+    con = duckdb.connect()
+    b_pq = tmp_path / "b.parquet"
+    p_pq = tmp_path / "p.parquet"
+    r_pq = tmp_path / "r.parquet"
+    lu_pq = tmp_path / "lu.parquet"
+    inf_empty = tmp_path / "inf_empty.parquet"
+    inf_edge_pier = tmp_path / "inf_edge_pier.parquet"
+
+    con.execute(
+        f"COPY (SELECT 0.0::DOUBLE AS lon, 0.0::DOUBLE AS lat, 100.0::DOUBLE AS area_m2, "
+        f"5.0::DOUBLE AS height_m, 'residential'::VARCHAR AS subtype, ''::VARCHAR AS bclass WHERE FALSE) TO '{b_pq}' (FORMAT PARQUET)"
+    )
+    con.execute(
+        f"COPY (SELECT 0.0::DOUBLE AS lon, 0.0::DOUBLE AS lat, ''::VARCHAR AS category, 0.9::DOUBLE AS confidence WHERE FALSE) TO '{p_pq}' (FORMAT PARQUET)"
+    )
+    con.execute(
+        f"COPY (SELECT ''::BLOB AS wkb, 'residential'::VARCHAR AS class, FALSE AS is_bridge, "
+        f"0.0::DOUBLE AS xmin, 0.0::DOUBLE AS ymin, 0.0::DOUBLE AS xmax, 0.0::DOUBLE AS ymax WHERE FALSE) TO '{r_pq}' (FORMAT PARQUET)"
+    )
+    # Multi-km industrial yard (~3 km x 3 km); pier sits ONLY along its northern edge (>2 km from south side)
+    ind_poly = shapely.box(10.02, 30.01, 10.05, 30.04)
+    con.execute(
+        "CREATE TABLE lu (wkb BLOB, subtype VARCHAR, lclass VARCHAR, xmin DOUBLE, ymin DOUBLE, xmax DOUBLE, ymax DOUBLE)"
+    )
+    con.execute(
+        "INSERT INTO lu VALUES (?, 'developed', 'industrial', 10.02, 30.01, 10.05, 30.04)",
+        [ind_poly.wkb],
+    )
+    con.execute(f"COPY lu TO '{lu_pq}' (FORMAT PARQUET)")
+
+    con.execute(
+        f"COPY (SELECT ''::BLOB AS wkb, 'pier'::VARCHAR AS iclass, "
+        f"0.0::DOUBLE AS xmin, 0.0::DOUBLE AS ymin, 0.0::DOUBLE AS xmax, 0.0::DOUBLE AS ymax WHERE FALSE) TO '{inf_empty}' (FORMAT PARQUET)"
+    )
+    pier_edge = shapely.LineString([(10.025, 30.042), (10.045, 30.042)])
+    con.execute(
+        "CREATE TABLE infp (wkb BLOB, iclass VARCHAR, xmin DOUBLE, ymin DOUBLE, xmax DOUBLE, ymax DOUBLE)"
+    )
+    con.execute(
+        "INSERT INTO infp VALUES (?, 'pier', 10.025, 30.042, 10.045, 30.042)",
+        [pier_edge.wkb],
+    )
+    con.execute(f"COPY infp TO '{inf_edge_pier}' (FORMAT PARQUET)")
+    con.close()
+
+    bounds = (*lonlat_to_mercator(10.0, 30.0), *lonlat_to_mercator(10.07, 30.06))
+    rad = np.full((192, 192), 110.0, dtype=np.float32)
+    valid = np.ones((192, 192), dtype=bool)
+
+    rgba_inland = render_point_emitters(bounds, 192, 192, None, b_pq, p_pq, r_pq, lu_pq, 1.85, rad, valid, inf_empty)
+    rgba_port = render_point_emitters(bounds, 192, 192, None, b_pq, p_pq, r_pq, lu_pq, 1.85, rad, valid, inf_edge_pier)
+
+    # 1. Inland industrial polygon with no piers produces zero synthetic carpet.
+    assert int(rgba_inland[..., 3].max()) == 0
+    # 2. Same polygon adjoining an edge-only pier lights BOTH northern and southern halves (>2 km from pier).
+    assert int(rgba_port[:96, :, 3].max()) > 180
+    assert int(rgba_port[96:, :, 3].max()) > 180
+    assert float((rgba_port[96:, :, 3] > 80).mean()) > 0.05
+
+    # 3. Isolated unmapped VIIRS hotspot stays a compact orange gas flare (not a speckle cloud).
+    yy, xx = np.mgrid[0:192, 0:192]
+    flare_rad = (80.0 * np.exp(-((xx - 96) ** 2 + (yy - 96) ** 2) / (2.0 * 5.0**2))).astype(np.float32)
+    rgba_flare = render_point_emitters(bounds, 192, 192, None, b_pq, p_pq, r_pq, lu_pq, 1.85, flare_rad, valid, inf_empty)
+    lit_flare = int((rgba_flare[..., 3] > 20).sum())
+    assert 1 <= lit_flare <= 12
+    peak_y, peak_x = np.unravel_index(np.argmax(rgba_flare[..., 3]), (192, 192))
+    assert int(rgba_flare[peak_y, peak_x, 0]) > int(rgba_flare[peak_y, peak_x, 2]) + 150
+
+    # 4. North-south block-layout invariance: splitting the port across two padded N/S blocks
+    #    matches the combined render within <= 2/255 displayed RGB.
+    minx, miny = lonlat_to_mercator(10.0, 30.0)
+    maxx, maxy = lonlat_to_mercator(10.07, 30.06)
+    midy = 0.5 * (miny + maxy)
+    pad_y = (maxy - miny) * 0.5  # 96 px halo matching production padding
+    comb = render_point_emitters((minx, miny - pad_y, maxx, maxy + pad_y), 192, 384, None, b_pq, p_pq, r_pq, lu_pq, 1.85, np.full((384, 192), 110.0, dtype=np.float32), np.ones((384, 192), dtype=bool), inf_edge_pier)[96:288]
+    top_b = render_point_emitters((minx, midy - pad_y, maxx, maxy + pad_y), 192, 288, None, b_pq, p_pq, r_pq, lu_pq, 1.85, np.full((288, 192), 110.0, dtype=np.float32), np.ones((288, 192), dtype=bool), inf_edge_pier)[96:192]
+    bot_b = render_point_emitters((minx, miny - pad_y, maxx, midy + pad_y), 192, 288, None, b_pq, p_pq, r_pq, lu_pq, 1.85, np.full((288, 192), 110.0, dtype=np.float32), np.ones((288, 192), dtype=bool), inf_edge_pier)[96:192]
+    stitched = np.concatenate([top_b, bot_b], axis=0)
+    disp_c = comb[..., :3].astype(np.float32) * (comb[..., 3:4].astype(np.float32) / 255.0)
+    disp_s = stitched[..., :3].astype(np.float32) * (stitched[..., 3:4].astype(np.float32) / 255.0)
+    assert float(np.abs(disp_c - disp_s).max()) <= 2.5
+
+    # 5. Coastline land mask carves open harbor water channels out of coarse port polygons,
+    #    handles shared polygon seams, and treats a valid 0-row land file as all-water (no seam!).
+    land_pq = tmp_path / "land.parquet"
+    land_empty_pq = tmp_path / "land_empty.parquet"
+    # Two abutting land polygons sharing y=30.0325; southern half (<30.025) is open water
+    land_a = shapely.box(10.02, 30.025, 10.05, 30.0325)
+    land_b = shapely.box(10.02, 30.0325, 10.05, 30.04)
+    con2 = duckdb.connect()
+    con2.execute("CREATE TABLE lnd (wkb BLOB, xmin DOUBLE, ymin DOUBLE, xmax DOUBLE, ymax DOUBLE)")
+    con2.execute("INSERT INTO lnd VALUES (?, 10.02, 30.025, 10.05, 30.0325)", [land_a.wkb])
+    con2.execute("INSERT INTO lnd VALUES (?, 10.02, 30.0325, 10.05, 30.04)", [land_b.wkb])
+    con2.execute(f"COPY lnd TO '{land_pq}' (FORMAT PARQUET)")
+    con2.execute(f"COPY (SELECT * FROM lnd WHERE FALSE) TO '{land_empty_pq}' (FORMAT PARQUET)")
+    con2.close()
+    rgba_carved = render_point_emitters(
+        bounds, 192, 192, None, b_pq, p_pq, r_pq, lu_pq, 1.85, rad, valid, inf_edge_pier, land_pq
+    )
+    assert int(rgba_carved[:96, :, 3].max()) > 180
+    assert float((rgba_carved[128:, :, 3] > 20).mean()) == 0.0
+    # Valid 0-row land parquet over open water must reject yard masts (not disable masking!)
+    rgba_all_water = render_point_emitters(
+        bounds, 192, 192, None, b_pq, p_pq, r_pq, lu_pq, 1.85, rad, valid, inf_edge_pier, land_empty_pq
+    )
+    assert int(rgba_all_water[128:, :, 3].max()) == 0
+
+
+def test_cross_chunk_pier_fetch_extends_to_industrial_envelope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A port polygon straddling two Overture chunks whose pier sits outside Chunk A's
+    bbox must extend Chunk A's pier/quay fetch envelope so both chunks render seamlessly."""
+    fetcher = OvertureFetcher(cache_dir=tmp_path)
+    con = duckdb.connect()
+    con.execute("INSTALL spatial; LOAD spatial;")
+
+    # Build a tiny local mock Overture S3 layout using real DuckDB parquet queries
+    s3_root = tmp_path / "mock_s3" / f"release/{fetcher.release}"
+    (s3_root / "theme=base/type=land_use").mkdir(parents=True)
+    (s3_root / "theme=base/type=infrastructure").mkdir(parents=True)
+    # 10 km wide industrial port polygon spanning lon 9.95..10.10; pier sits ONLY at lon 10.095
+    port_poly = shapely.box(9.95, 30.01, 10.10, 30.04)
+    pier_line = shapely.LineString([(10.095, 30.015), (10.095, 30.035)])
+    con.execute(
+        "CREATE TABLE mock_lu (geometry GEOMETRY, subtype VARCHAR, class VARCHAR, "
+        "bbox STRUCT(xmin DOUBLE, ymin DOUBLE, xmax DOUBLE, ymax DOUBLE))"
+    )
+    con.execute(
+        "INSERT INTO mock_lu VALUES (ST_GeomFromWKB(?), 'developed', 'industrial', "
+        "{'xmin': 9.95, 'ymin': 30.01, 'xmax': 10.10, 'ymax': 30.04})",
+        [port_poly.wkb],
+    )
+    con.execute(f"COPY mock_lu TO '{s3_root / 'theme=base/type=land_use/part0.parquet'}' (FORMAT PARQUET)")
+
+    con.execute(
+        "CREATE TABLE mock_inf (geometry GEOMETRY, subtype VARCHAR, class VARCHAR, "
+        "bbox STRUCT(xmin DOUBLE, ymin DOUBLE, xmax DOUBLE, ymax DOUBLE))"
+    )
+    con.execute(
+        "INSERT INTO mock_inf VALUES (ST_GeomFromWKB(?), 'water', 'pier', "
+        "{'xmin': 10.095, 'ymin': 30.015, 'xmax': 10.095, 'ymax': 30.035})",
+        [pier_line.wkb],
+    )
+    con.execute(f"COPY mock_inf TO '{s3_root / 'theme=base/type=infrastructure/part0.parquet'}' (FORMAT PARQUET)")
+
+    # Intercept S3 URLs to read from our local mock parquet files; skip buildings/places/roads
+    real_execute = con.execute
+    captured_inf_sql: list[str] = []
+
+    class _ProxyCon:
+        def execute(self, sql: str):
+            rewritten = sql.replace(
+                f"s3://overturemaps-us-west-2/release/{fetcher.release}", str(s3_root)
+            )
+            if "type=infrastructure" in rewritten:
+                captured_inf_sql.append(rewritten)
+            if any(k in rewritten for k in ("type=building", "type=place", "type=segment", "type=land/")):
+                dest = rewritten.split(") TO '")[1].split("'")[0]
+                Path(dest).write_bytes(b"stub")
+                return None
+            return real_execute(rewritten)
+
+    monkeypatch.setattr(fetcher, "_connect", lambda: _ProxyCon())
+
+    # Chunk A covers lon 9.90..10.00 (pier at 10.095 is ~9.5 km outside Chunk A's bbox!)
+    chunk_a = fetcher.fetch_bbox((9.90, 30.00, 10.00, 30.05))
+    # Chunk B covers lon 10.00..10.12 (contains the pier directly)
+    chunk_b = fetcher.fetch_bbox((10.00, 30.00, 10.12, 30.05))
+
+    assert chunk_a.infrastructure is not None and chunk_a.infrastructure.name.endswith("_infrastructure_v2.parquet")
+    assert len(captured_inf_sql) == 2
+    # Chunk A must have extended its top-level AND bounding box past 10.10 and fetched the pier!
+    assert "bbox.xmax >=" in captured_inf_sql[0]
+    n_piers_a = con.execute(
+        f"SELECT COUNT(*) FROM read_parquet('{chunk_a.infrastructure}') WHERE iclass = 'pier'"
+    ).fetchone()[0]
+    n_piers_b = con.execute(
+        f"SELECT COUNT(*) FROM read_parquet('{chunk_b.infrastructure}') WHERE iclass = 'pier'"
+    ).fetchone()[0]
+    assert n_piers_a == 1 and n_piers_b == 1
+    con.close()
+
+
+def test_parallel_overviews_and_webp_export_match_serial_and_viirs_floor_conservative(
+    tmp_path: Path,
+) -> None:
+    """Multi-threaded overview downsampling and ordered WebP export must be byte-identical
+    to serial execution, and Vnp46a4Provider.has_lit_pixels must use minimum chunk latitude."""
+    rng = np.random.default_rng(7)
+    tiles = []
+    for y in range(6):
+        for x in range(6):
+            arr = np.zeros((256, 256, 4), dtype=np.uint8)
+            arr[16:240, 16:240, :3] = rng.integers(80, 255, size=(224, 224, 3), dtype=np.uint8)
+            arr[16:240, 16:240, 3] = rng.integers(30, 255, size=(224, 224), dtype=np.uint8)
+            tiles.append((4, x, y, encode_tile_png(arr)))
+
+    out_serial = tmp_path / "serial.pmtiles"
+    out_parallel = tmp_path / "parallel.pmtiles"
+    for workers, out_path, db_name in (
+        (1, out_serial, "s1.sqlite"),
+        (4, out_parallel, "s4.sqlite"),
+    ):
+        with closing(TileStageDB(tmp_path / db_name)) as db:
+            db.put_tiles(tiles)
+            db.build_overviews(4, 2, workers=workers)
+            db.export_pmtiles(out_path, (0, 0, 10, 10), 2, 4, {"test": True}, workers=workers)
+    assert out_serial.read_bytes() == out_parallel.read_bytes()
+
+    # Conservative VIIRS chunk floor: chunk spanning 50N..60N with a pixel at 50.5N (0.90 nW)
+    # is above 50N floor+0.30 (0.80) but below 55N center floor+0.30 (0.94); must return True!
+    vp = Vnp46a4Provider(year=2025, cache_dir=tmp_path)
+    g_path = vp.cache_dir / "VNP46A4_2025_h18v03.h5"  # 0..10E, 50..60N
+    g_path.parent.mkdir(parents=True, exist_ok=True)
+    with h5py.File(g_path, "w") as hf:
+        arr = np.zeros((2400, 2400), dtype=np.float32)
+        arr[2280, 1200] = 0.90  # ~50.5N, 5.0E
+        ds = hf.create_dataset(vp.dataset_path, data=arr)
+        ds.attrs["_FillValue"] = 65535.0
+        ds.attrs["scale_factor"] = 1.0
+        ds.attrs["add_offset"] = 0.0
+    bounds = (*lonlat_to_mercator(0.5, 50.1), *lonlat_to_mercator(9.5, 59.9))
+    assert vp.has_lit_pixels(bounds) is True

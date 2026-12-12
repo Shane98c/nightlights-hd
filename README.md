@@ -84,7 +84,7 @@ After an interruption, repeat the command with `--resume` and the same rendering
 
 ### 4. Interactive demo & local viewer
 
-Launch the built-in MapLibre GL JS viewer (OpenFreeMap Dark, zero API key) to inspect any local `.pmtiles` archive across `z0–z12`, toggle live against **NASA GIBS NOAA-21 (latest daily BRDF-corrected Black Marble)** and **NASA GIBS 2016**, and **compare directly against 15 georeferenced NASA ISS astronaut photos** across 6 regions (Las Vegas, SF Bay, Los Angeles, New York, Chicago, Denver, Paris, Rome, Madrid, Cairo, Dubai, Tokyo, Seoul, São Paulo, Johannesburg, bundled in [`demo/iss/`](demo/iss/)):
+Launch the built-in MapLibre GL JS viewer (OpenFreeMap Dark, zero API key) to inspect any local `.pmtiles` archive across `z0–z12`, toggle live against **NASA GIBS NOAA-21 (latest daily BRDF-corrected Black Marble)** and **NASA GIBS 2016**, and **compare directly against 14 georeferenced NASA ISS astronaut photos** across 5 continents (Las Vegas, SF Bay, Los Angeles, New York, Chicago, Denver, Paris, Rome, Madrid, Cairo, Tokyo, Seoul, São Paulo, Johannesburg, bundled in [`demo/iss/`](demo/iss/)):
 
 ```bash
 uv run nightlights-hd serve dist/nightlights-hd-2025-z12.pmtiles --port 8787

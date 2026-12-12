@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import shutil
 import sqlite3
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -201,6 +203,7 @@ class TileStageDB:
         viirs_provider: Any = None,
         bounds: tuple[float, float, float, float] | None = None,
         palette: str = "warm",
+        workers: int | None = None,
     ) -> dict[int, int]:
         """Build overview pyramid from max_zoom down to min_zoom.
 
@@ -239,41 +242,78 @@ class TileStageDB:
         )
         emitter_min_zoom = max(min_zoom, 7) if use_native_viirs else min_zoom
 
+        n_threads = max(1, min(workers or (os.cpu_count() or 4), 16))
+
+        def _downsample_parent(
+            item: tuple[int, int, list[tuple[int, int, bytes]], int],
+        ) -> tuple[int, int, int, bytes] | None:
+            px, py, raw_kids, target_z = item
+            cx, cy = px * 2, py * 2
+            kids: dict[tuple[int, int], np.ndarray] = {
+                (x - cx, y - cy): decode_tile_rgba(data) for x, y, data in raw_kids
+            }
+            parent_rgba = downsample_quad(
+                kids.get((0, 0)),
+                kids.get((1, 0)),
+                kids.get((0, 1)),
+                kids.get((1, 1)),
+                target_z=target_z,
+            )
+            if parent_rgba[..., 3].max() < 2:
+                return None
+            # Stage overviews as lossless PNG so repeated downsampling never desaturates
+            # isolated warm/amber lights; WebP encoding happens once in export_pmtiles().
+            return (target_z, px, py, encode_tile_png(parent_rgba))
+
+        batch_size = 256
         for z in range(max_zoom - 1, emitter_min_zoom - 1, -1):
             child_z = z + 1
             parents = self.con.execute(
                 "SELECT DISTINCT x >> 1 AS px, y >> 1 AS py FROM tiles WHERE z = ?",
                 (child_z,),
             ).fetchall()
-            batch: list[tuple[int, int, int, bytes]] = []
-            for px, py in parents:
-                cx, cy = px * 2, py * 2
-                rows = self.con.execute(
-                    """
-                    SELECT x, y, data FROM tiles
-                    WHERE z = ? AND x IN (?, ?) AND y IN (?, ?)
-                    """,
-                    (child_z, cx, cx + 1, cy, cy + 1),
-                ).fetchall()
-                kids: dict[tuple[int, int], np.ndarray] = {
-                    (x - cx, y - cy): decode_tile_rgba(data) for x, y, data in rows
-                }
-                parent_rgba = downsample_quad(
-                    kids.get((0, 0)),
-                    kids.get((1, 0)),
-                    kids.get((0, 1)),
-                    kids.get((1, 1)),
-                    target_z=z,
-                )
-                if parent_rgba[..., 3].max() < 2:
-                    continue
-                # Stage overviews as lossless PNG so repeated downsampling never desaturates
-                # isolated warm/amber lights; WebP encoding happens once in export_pmtiles().
-                batch.append((z, px, py, encode_tile_png(parent_rgba)))
-                if len(batch) >= 500:
+            if not parents:
+                counts[z] = 0
+                continue
+            if n_threads > 1 and len(parents) > 8:
+                with ThreadPoolExecutor(max_workers=n_threads) as pool:
+                    for start in range(0, len(parents), batch_size):
+                        chunk_parents = parents[start : start + batch_size]
+                        work = []
+                        for px, py in chunk_parents:
+                            cx, cy = px * 2, py * 2
+                            rows = self.con.execute(
+                                """
+                                SELECT x, y, data FROM tiles
+                                WHERE z = ? AND x IN (?, ?) AND y IN (?, ?)
+                                """,
+                                (child_z, cx, cx + 1, cy, cy + 1),
+                            ).fetchall()
+                            work.append((px, py, rows, z))
+                        out_batch = [
+                            res for res in pool.map(_downsample_parent, work) if res is not None
+                        ]
+                        if out_batch:
+                            self.put_tiles(out_batch)
+            else:
+                batch: list[tuple[int, int, int, bytes]] = []
+                for px, py in parents:
+                    cx, cy = px * 2, py * 2
+                    rows = self.con.execute(
+                        """
+                        SELECT x, y, data FROM tiles
+                        WHERE z = ? AND x IN (?, ?) AND y IN (?, ?)
+                        """,
+                        (child_z, cx, cx + 1, cy, cy + 1),
+                    ).fetchall()
+                    res = _downsample_parent((px, py, rows, z))
+                    if res is not None:
+                        batch.append(res)
+                    if len(batch) >= 500:
+                        self.put_tiles(batch)
+                        batch.clear()
+                if batch:
                     self.put_tiles(batch)
-                    batch.clear()
-            self.put_tiles(batch)
             cur = self.con.execute("SELECT COUNT(*) FROM tiles WHERE z = ?", (z,)).fetchone()
             counts[z] = int(cur[0]) if cur else 0
 
@@ -299,6 +339,7 @@ class TileStageDB:
         max_zoom: int,
         metadata: dict[str, Any],
         webp_quality: int = 86,
+        workers: int | None = None,
     ) -> dict[str, Any]:
         """Pack staged tiles in Hilbert order into a PMTiles v3 WebP archive.
 
@@ -338,17 +379,39 @@ class TileStageDB:
             "center_lat_e7": int(round(center_lat * 1e7)),
         }
 
+        n_threads = max(1, min(workers or (os.cpu_count() or 4), 16))
+
+        def _ensure_webp(raw: bytes) -> bytes:
+            if raw[:4] == b"RIFF":
+                return raw
+            return encode_tile_webp(decode_tile_rgba(raw), quality=webp_quality)
+
         tmp = output_path.with_suffix(".pmtiles.part")
         try:
             with tmp.open("wb") as f:
                 writer = Writer(f)
-                for tile_id, z, x, y in ordered:
-                    data = self.con.execute(
-                        "SELECT data FROM tiles WHERE z = ? AND x = ? AND y = ?", (z, x, y)
-                    ).fetchone()[0]
-                    if data[:4] != b"RIFF":
-                        data = encode_tile_webp(decode_tile_rgba(data), quality=webp_quality)
-                    writer.write_tile(tile_id, data)
+                if n_threads > 1 and len(ordered) > 16:
+                    batch_size = 256
+                    with ThreadPoolExecutor(max_workers=n_threads) as pool:
+                        for start in range(0, len(ordered), batch_size):
+                            chunk = ordered[start : start + batch_size]
+                            raw_blobs = [
+                                self.con.execute(
+                                    "SELECT data FROM tiles WHERE z = ? AND x = ? AND y = ?",
+                                    (z, x, y),
+                                ).fetchone()[0]
+                                for _tid, z, x, y in chunk
+                            ]
+                            for (tile_id, _z, _x, _y), webp_bytes in zip(
+                                chunk, pool.map(_ensure_webp, raw_blobs)
+                            ):
+                                writer.write_tile(tile_id, webp_bytes)
+                else:
+                    for tile_id, z, x, y in ordered:
+                        data = self.con.execute(
+                            "SELECT data FROM tiles WHERE z = ? AND x = ? AND y = ?", (z, x, y)
+                        ).fetchone()[0]
+                        writer.write_tile(tile_id, _ensure_webp(data))
                 writer.finalize(header, metadata)
             tmp.replace(output_path)
         finally:
