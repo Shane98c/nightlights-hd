@@ -189,16 +189,13 @@ def test_pmtiles_roundtrip_and_overviews(tmp_path: Path) -> None:
     assert int(parent[200, 200, 3]) == 0
 
     # Verify linear-light (gamma 2.2) integration preserves sparse point-light visibility
-    # instead of losing >50% energy per zoom level under gamma-encoded averaging.
+    # without ever amplifying isolated pixels or shifting grayscale neutrality.
     sparse = np.zeros((256, 256, 4), dtype=np.uint8)
     sparse[0::2, 0::2] = (255, 220, 170, 220)  # 1 of 4 pixels lit
     p_sparse = downsample_quad(sparse, None, None, None, target_z=11)
-    p_continent = downsample_quad(sparse, None, None, None, target_z=6)
-    # Gamma-space average would be 220/4 = 55; linear-light integration yields ~120+
-    # at city zoom and lifts higher at continent scale while keeping unlit tiles dark.
-    assert int(p_sparse[32, 32, 3]) > 110
-    assert int(p_continent[32, 32, 3]) > int(p_sparse[32, 32, 3])
-    assert int(p_continent[200, 200, 3]) == 0
+    # Gamma-space average would be 220/4 = 55; linear-light integration yields ~117.
+    assert int(p_sparse[32, 32, 3]) > 105
+    assert int(p_sparse[200, 200, 3]) == 0
 
 
 def test_lossless_overview_preserves_orange_chroma(tmp_path: Path) -> None:
@@ -646,3 +643,99 @@ def test_overview_preflight_reserves_both_pmtiles_copies(tmp_path, monkeypatch):
         with pytest.raises(StageError, match="overviews and export"):
             db.build_overviews(2, 2, output_path=tmp_path / "out.pmtiles")
         assert db.is_block_done("a")
+
+
+def test_downsample_quad_monotonic_decay_and_neutral_grayscale() -> None:
+    """Isolated points must decay monotonically across zooms, and grayscale/orange stay true."""
+    # Single opaque pixel at z12 must decay strictly and vanish well before z0.
+    tile = np.zeros((256, 256, 4), dtype=np.uint8)
+    tile[64, 64] = (255, 180, 60, 255)
+    prev_max = 255
+    for z in range(11, -1, -1):
+        tile = downsample_quad(tile, None, None, None, target_z=z)
+        cur_max = int(tile[..., 3].max())
+        assert cur_max <= prev_max
+        prev_max = cur_max
+    assert prev_max == 0
+
+    # Uniform orange must stay orange (never whiten to gray/cream) across reductions.
+    orange = np.zeros((256, 256, 4), dtype=np.uint8)
+    orange[:, :] = (255, 180, 60, 255)
+    for z in (10, 8, 6, 4):
+        orange = downsample_quad(orange, orange, orange, orange, target_z=z)
+    assert int(orange[64, 64, 0]) == 255
+    assert int(orange[64, 64, 2]) < 80
+
+    # Grayscale must stay strictly R == G == B with zero tint drift.
+    gray = np.zeros((256, 256, 4), dtype=np.uint8)
+    gray[32:96, 32:96] = (255, 255, 255, 200)
+    g_out = downsample_quad(gray, None, None, None, target_z=6)
+    lit = g_out[..., 3] > 0
+    assert np.array_equal(g_out[..., 0][lit], g_out[..., 1][lit])
+    assert np.array_equal(g_out[..., 1][lit], g_out[..., 2][lit])
+
+
+def test_viirs_overviews_conserve_area_weighted_radiance_and_hierarchy(tmp_path: Path) -> None:
+    """Verify exact cos^2(lat) conservation, seamless granule stitching, and z4 metro-vs-town hierarchy."""
+    from nightlights_hd.viirs_overviews import (
+        blend_emitter_and_viirs,
+        mercator_cos2_weights,
+        radiance_to_rgba,
+        read_stitched_excess_radiance,
+        reduce_radiance_quad,
+    )
+
+    # 1. Exact spherical cos^2(lat) radiance conservation across 2x2 quad reduction.
+    r_tl = np.full((256, 256), 12.0, dtype=np.float32)
+    r_tr = np.full((256, 256), 4.0, dtype=np.float32)
+    r_bl = np.full((256, 256), 30.0, dtype=np.float32)
+    # Missing BR child represents 0 nW dark ocean/desert with full cos^2(lat) area.
+    children = {(20, 40): r_tl, (21, 40): r_tr, (20, 41): r_bl}
+    parent = reduce_radiance_quad(8, 10, 20, children)
+
+    c_top = mercator_cos2_weights(8, 40)
+    c_bot = mercator_cos2_weights(8, 41)
+    c_par = mercator_cos2_weights(7, 20)
+    total_child = float((r_tl * c_top).sum() + (r_tr * c_top).sum() + (r_bl * c_bot).sum())
+    # Each parent pixel aggregates 4 child pixels (each 1/4 Mercator dx*dy), so parent area = 4x child cell
+    total_parent = float((parent * c_par).sum() * 4.0)
+    assert abs(total_parent - total_child) / total_child < 1e-3
+
+    # 2. Seamless granule stitching across 120W (h=5 -> h=6) and 40N (v=4 -> v=5) boundary.
+    provider = Vnp46a4Provider(year=2025, cache_dir=tmp_path)
+    for h, v in ((5, 4), (6, 4), (5, 5), (6, 5)):
+        g_path = provider.cache_dir / f"VNP46A4_2025_h{h:02d}v{v:02d}.h5"
+        g_path.parent.mkdir(parents=True, exist_ok=True)
+        with h5py.File(g_path, "w") as hf:
+            arr = np.full((2400, 2400), 10.6, dtype=np.float32)
+            ds = hf.create_dataset(provider.dataset_path, data=arr)
+            ds.attrs["_FillValue"] = 65535.0
+            ds.attrs["scale_factor"] = 1.0
+            ds.attrs["add_offset"] = 0.0
+
+    stitched, _ = read_stitched_excess_radiance(provider, -120.2, 39.8, -119.8, 40.2)
+    # All pixels across the 4-granule junction should be uniformly ~10.0 nW (10.6 - 0.50 floor - 0.10 margin).
+    assert float(stitched.min()) > 9.95
+    assert float(stitched.max()) < 10.05
+
+    # 3. Non-recursive hierarchy: 100 nW metro >> 1.5 nW town >> 0 nW dark desert, and gray is neutral.
+    rad_test = np.array([[0.0, 0.5, 1.5, 40.0, 110.0]], dtype=np.float32)
+    warm_rgba = radiance_to_rgba(rad_test, palette="warm")
+    gray_rgba = radiance_to_rgba(rad_test, palette="gray")
+    assert int(warm_rgba[0, 0, 3]) == 0
+    assert int(warm_rgba[0, 1, 3]) < int(warm_rgba[0, 2, 3]) < int(warm_rgba[0, 3, 3]) < int(warm_rgba[0, 4, 3])
+    assert int(warm_rgba[0, 2, 3]) < 95   # 1.5 nW town stays realistic, NOT blown out to 230!
+    assert int(warm_rgba[0, 4, 3]) >= 250  # 110 nW metro blazes!
+    lit_g = gray_rgba[..., 3] > 0
+    assert np.array_equal(gray_rgba[..., 0][lit_g], gray_rgba[..., 1][lit_g])
+    assert np.array_equal(gray_rgba[..., 1][lit_g], gray_rgba[..., 2][lit_g])
+
+    # 4. Linear-light blend stays neutral for gray and strictly transparent on zero support.
+    e_tile = np.zeros((256, 256, 4), dtype=np.uint8)
+    v_tile = np.zeros((256, 256, 4), dtype=np.uint8)
+    e_tile[10:20, 10:20] = (255, 255, 255, 180)
+    v_tile[10:20, 10:20] = (255, 255, 255, 120)
+    blended = blend_emitter_and_viirs(e_tile, v_tile, 0.5)
+    assert int(blended[0, 0, 3]) == 0
+    assert 140 < int(blended[15, 15, 3]) < 170
+    assert int(blended[15, 15, 0]) == int(blended[15, 15, 1]) == int(blended[15, 15, 2])

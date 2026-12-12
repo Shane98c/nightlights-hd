@@ -49,12 +49,11 @@ def downsample_quad(
 ) -> np.ndarray:
     """Downsample up to four 256x256 RGBA child tiles into one 256x256 parent tile.
 
-    Integrates optical flux in linear light (gamma 2.2) with zoom-aware exposure
-    compensation: close-up overviews (z11-z10) preserve HDR street-level dynamic range,
-    while regional and continent-scale zooms (z9-z0) progressively recover sub-pixel
-    point-emitter flux so cities and towns match satellite/GIBS legibility without
-    introducing any dark-terrain leak or cross-tile seams.
+    Uses pure flux-conserving linear-light (gamma 2.2) 2x2 averaging so high-zoom city
+    detail stays crisp and warm-chromatic without ever amplifying isolated pixels, shifting
+    grayscale neutrality, or compounding exposure across zoom levels.
     """
+    _ = target_z  # Retained for signature compatibility; exposure is never compounded recursively.
     canvas = np.zeros((TILE_SIZE * 2, TILE_SIZE * 2, 4), dtype=np.uint8)
     if tl is not None:
         canvas[:TILE_SIZE, :TILE_SIZE] = tl
@@ -71,39 +70,7 @@ def downsample_quad(
 
     gamma = 2.2
     lin = np.power(np.clip(disp, 0.0, 1.0), gamma)
-    lin_blocks = lin.reshape(TILE_SIZE, 2, TILE_SIZE, 2, 3)
-    lin_avg = lin_blocks.mean(axis=(1, 3))
-    lin_max = lin_blocks.max(axis=(1, 3))
-
-    if target_z is None or target_z >= 10:
-        w_max, gain, shoulder = 0.08, 1.08, 0.0
-    elif target_z >= 8:
-        w_max, gain, shoulder = 0.22, 1.35, 0.25
-    elif target_z >= 7:
-        w_max, gain, shoulder = 0.35, 1.65, 0.35
-    else:
-        w_max, gain, shoulder = 0.40, 1.80, 0.40
-
-    # Keep flux-weighted warm chromaticity so cool-LED arterials don't bleach neighborhoods gray.
-    chroma_src = 0.85 * lin_avg + 0.15 * lin_max
-    chroma_lum = chroma_src.max(axis=-1, keepdims=True)
-    chroma = np.where(chroma_lum > 1e-6, chroma_src / np.maximum(chroma_lum, 1e-6), 0.0)
-
-    lum_avg = lin_avg.max(axis=-1, keepdims=True)
-    lum_max = lin_max.max(axis=-1, keepdims=True)
-    energy = ((1.0 - w_max) * lum_avg + w_max * lum_max) * gain
-
-    if shoulder > 0.0:
-        e_soft = energy / (1.0 + shoulder * energy) * (1.0 + shoulder)
-        lin_out = chroma * e_soft
-        # Gently bloom saturated metro cores toward warm cream-white at regional/continent zooms.
-        core = np.clip((energy - 0.90) / 1.60, 0.0, 0.50)
-        core_tint = np.array([1.00, 0.94, 0.84], dtype=np.float32)
-        lin_out = lin_out * (1.0 - core) + np.clip(e_soft, 0.0, 1.0) * core_tint * core
-    else:
-        lin_out = chroma * energy
-
-    lin_out = np.clip(lin_out, 0.0, 1.0)
+    lin_out = np.clip(lin.reshape(TILE_SIZE, 2, TILE_SIZE, 2, 3).mean(axis=(1, 3)), 0.0, 1.0)
     disp_out = np.power(lin_out, 1.0 / gamma)
 
     a_out = np.clip(disp_out.max(axis=-1, keepdims=True), 0.0, 1.0)
@@ -231,8 +198,19 @@ class TileStageDB:
     def build_overviews(
         self, max_zoom: int, min_zoom: int = 0, webp_quality: int = 86, *,
         output_path: Path | None = None,
+        viirs_provider: Any = None,
+        bounds: tuple[float, float, float, float] | None = None,
+        palette: str = "warm",
     ) -> dict[int, int]:
-        """Recursively downsample tiles from max_zoom down to min_zoom."""
+        """Build overview pyramid from max_zoom down to min_zoom.
+
+        When a Vnp46a4Provider and build bounds are supplied, uses pure linear-light
+        downsampling for z11-z10, blends with native VNP46A4 radiance across z9-z8, and
+        renders z7-z0 directly from spherical-area-weighted native VNP46A4 radiance.
+        """
+        from nightlights_hd.viirs import Vnp46a4Provider
+        from nightlights_hd.viirs_overviews import build_viirs_low_zoom_overviews
+
         count, payload = self.con.execute(
             "SELECT COUNT(*), COALESCE(SUM(length(data) + 64), 0) FROM tiles WHERE z = ?",
             (max_zoom,),
@@ -253,7 +231,15 @@ class TileStageDB:
             self.con.execute("DELETE FROM tiles WHERE z < ?", (max_zoom,))
         counts = {max_zoom: count}
 
-        for z in range(max_zoom - 1, min_zoom - 1, -1):
+        use_native_viirs = (
+            isinstance(viirs_provider, Vnp46a4Provider)
+            and bounds is not None
+            and min_zoom <= 8
+            and max_zoom > min_zoom
+        )
+        emitter_min_zoom = max(min_zoom, 7) if use_native_viirs else min_zoom
+
+        for z in range(max_zoom - 1, emitter_min_zoom - 1, -1):
             child_z = z + 1
             parents = self.con.execute(
                 "SELECT DISTINCT x >> 1 AS px, y >> 1 AS py FROM tiles WHERE z = ?",
@@ -290,6 +276,19 @@ class TileStageDB:
             self.put_tiles(batch)
             cur = self.con.execute("SELECT COUNT(*) FROM tiles WHERE z = ?", (z,)).fetchone()
             counts[z] = int(cur[0]) if cur else 0
+
+        if use_native_viirs:
+            assert bounds is not None
+            viirs_counts = build_viirs_low_zoom_overviews(
+                self,
+                viirs_provider,
+                bounds=bounds,
+                max_zoom=max_zoom,
+                min_zoom=min_zoom,
+                palette=palette,
+            )
+            counts.update(viirs_counts)
+
         return counts
 
     def export_pmtiles(

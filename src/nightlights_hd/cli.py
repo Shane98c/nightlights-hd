@@ -591,7 +591,13 @@ def cmd_build(args: argparse.Namespace) -> int:
 
         print(f"[nightlights-hd] Building pyramid overviews z{max_zoom - 1}..z{min_zoom}...")
         zoom_counts = db.build_overviews(
-            max_zoom, min_zoom, webp_quality=args.webp_quality, output_path=output_path
+            max_zoom,
+            min_zoom,
+            webp_quality=args.webp_quality,
+            output_path=output_path,
+            viirs_provider=viirs_provider,
+            bounds=bbox,
+            palette=args.palette if args.mode == "dasymetric" else "warm",
         )
         print("  Tile counts by zoom:", zoom_counts)
 
