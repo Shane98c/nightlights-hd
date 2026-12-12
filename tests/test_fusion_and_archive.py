@@ -192,9 +192,13 @@ def test_pmtiles_roundtrip_and_overviews(tmp_path: Path) -> None:
     # instead of losing >50% energy per zoom level under gamma-encoded averaging.
     sparse = np.zeros((256, 256, 4), dtype=np.uint8)
     sparse[0::2, 0::2] = (255, 220, 170, 220)  # 1 of 4 pixels lit
-    p_sparse = downsample_quad(sparse, None, None, None)
-    # Gamma-space average would be 220/4 = 55; linear-light integration yields ~120+.
+    p_sparse = downsample_quad(sparse, None, None, None, target_z=11)
+    p_continent = downsample_quad(sparse, None, None, None, target_z=6)
+    # Gamma-space average would be 220/4 = 55; linear-light integration yields ~120+
+    # at city zoom and lifts higher at continent scale while keeping unlit tiles dark.
     assert int(p_sparse[32, 32, 3]) > 110
+    assert int(p_continent[32, 32, 3]) > int(p_sparse[32, 32, 3])
+    assert int(p_continent[200, 200, 3]) == 0
 
 
 def test_lossless_overview_preserves_orange_chroma(tmp_path: Path) -> None:

@@ -45,12 +45,15 @@ def downsample_quad(
     tr: np.ndarray | None,
     bl: np.ndarray | None,
     br: np.ndarray | None,
+    target_z: int | None = None,
 ) -> np.ndarray:
     """Downsample up to four 256x256 RGBA child tiles into one 256x256 parent tile.
 
-    Uses premultiplied-alpha compositing plus a subtle peak-preserving blend on
-    alpha so thin illuminated highways, bridges, and small towns remain legible
-    at lower zoom levels instead of fading away.
+    Integrates optical flux in linear light (gamma 2.2) with zoom-aware exposure
+    compensation: close-up overviews (z11-z10) preserve HDR street-level dynamic range,
+    while regional and continent-scale zooms (z9-z0) progressively recover sub-pixel
+    point-emitter flux so cities and towns match satellite/GIBS legibility without
+    introducing any dark-terrain leak or cross-tile seams.
     """
     canvas = np.zeros((TILE_SIZE * 2, TILE_SIZE * 2, 4), dtype=np.uint8)
     if tl is not None:
@@ -66,17 +69,41 @@ def downsample_quad(
     a = arr[..., 3:4]
     disp = arr[..., :3] * a
 
-    # Integrate optical flux in linear light (gamma 2.2) across the 2x2 child block and
-    # re-encode to display space. Averaging gamma-encoded pixels directly loses ~50% energy
-    # per zoom level on sparse night-light grids; linear integration preserves true city and
-    # town brightness across z12 -> z0 while preserving exact straight-alpha RGB chroma.
     gamma = 2.2
     lin = np.power(np.clip(disp, 0.0, 1.0), gamma)
     lin_blocks = lin.reshape(TILE_SIZE, 2, TILE_SIZE, 2, 3)
     lin_avg = lin_blocks.mean(axis=(1, 3))
     lin_max = lin_blocks.max(axis=(1, 3))
-    # Gentle 6% linear peak lift keeps razor-thin bridges and tiny towns crisp at low zooms
-    lin_out = np.clip(0.94 * lin_avg + 0.06 * lin_max, 0.0, 1.0)
+
+    if target_z is None or target_z >= 10:
+        w_max, gain, shoulder = 0.08, 1.08, 0.0
+    elif target_z >= 8:
+        w_max, gain, shoulder = 0.22, 1.35, 0.25
+    elif target_z >= 7:
+        w_max, gain, shoulder = 0.35, 1.65, 0.35
+    else:
+        w_max, gain, shoulder = 0.40, 1.80, 0.40
+
+    # Keep flux-weighted warm chromaticity so cool-LED arterials don't bleach neighborhoods gray.
+    chroma_src = 0.85 * lin_avg + 0.15 * lin_max
+    chroma_lum = chroma_src.max(axis=-1, keepdims=True)
+    chroma = np.where(chroma_lum > 1e-6, chroma_src / np.maximum(chroma_lum, 1e-6), 0.0)
+
+    lum_avg = lin_avg.max(axis=-1, keepdims=True)
+    lum_max = lin_max.max(axis=-1, keepdims=True)
+    energy = ((1.0 - w_max) * lum_avg + w_max * lum_max) * gain
+
+    if shoulder > 0.0:
+        e_soft = energy / (1.0 + shoulder * energy) * (1.0 + shoulder)
+        lin_out = chroma * e_soft
+        # Gently bloom saturated metro cores toward warm cream-white at regional/continent zooms.
+        core = np.clip((energy - 0.90) / 1.60, 0.0, 0.50)
+        core_tint = np.array([1.00, 0.94, 0.84], dtype=np.float32)
+        lin_out = lin_out * (1.0 - core) + np.clip(e_soft, 0.0, 1.0) * core_tint * core
+    else:
+        lin_out = chroma * energy
+
+    lin_out = np.clip(lin_out, 0.0, 1.0)
     disp_out = np.power(lin_out, 1.0 / gamma)
 
     a_out = np.clip(disp_out.max(axis=-1, keepdims=True), 0.0, 1.0)
@@ -250,6 +277,7 @@ class TileStageDB:
                     kids.get((1, 0)),
                     kids.get((0, 1)),
                     kids.get((1, 1)),
+                    target_z=z,
                 )
                 if parent_rgba[..., 3].max() < 2:
                     continue
