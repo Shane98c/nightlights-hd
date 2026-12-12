@@ -299,10 +299,12 @@ def render_point_emitters(
     else:
         v_valid = valid_mask.astype(bool)
 
-    # Subtract sensor noise floor (~0.5 nW/cm^2/sr) so unlit ocean/wilderness is exact zero
-    v_obs = np.where(v_valid, np.maximum(rad_nw - 0.5, 0.0), 0.0).astype(np.float32)
-
     center_lat = (south + north) / 2.0
+    # Subtract sensor noise floor: ~0.50 nW at mid-latitudes, ramping smoothly to ~1.15 nW
+    # above 52°N to suppress high-latitude auroral/snow-albedo background haze in VNP46A4.
+    noise_floor = 0.50 + 0.65 * float(np.clip((abs(center_lat) - 52.0) / 14.0, 0.0, 1.0))
+    v_obs = np.where(v_valid, np.maximum(rad_nw - noise_floor, 0.0), 0.0).astype(np.float32)
+
     cos_lat = math.cos(math.radians(center_lat))
     dx_m = ((maxx - minx) / width) * cos_lat
     dy_m = ((maxy - miny) / height) * cos_lat
@@ -331,23 +333,28 @@ def render_point_emitters(
         r[0]
         for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{roads_parquet}')").fetchall()
     }
+    has_bridge_col = "is_bridge" in road_cols
+    bridge_sel = "COALESCE(is_bridge, FALSE)" if has_bridge_col else "FALSE"
     if {"xmin", "ymin", "xmax", "ymax"} <= road_cols:
         road_rows = con.execute(
             f"""
-            SELECT wkb, class FROM read_parquet('{roads_parquet}')
+            SELECT wkb, class, {bridge_sel} FROM read_parquet('{roads_parquet}')
             WHERE xmin <= {east} AND xmax >= {west} AND ymin <= {north} AND ymax >= {south}
             """
         ).fetchall()
     else:
-        road_rows = con.execute(f"SELECT wkb, class FROM read_parquet('{roads_parquet}')").fetchall()
+        road_rows = con.execute(
+            f"SELECT wkb, class, {bridge_sel} FROM read_parquet('{roads_parquet}')"
+        ).fetchall()
 
     raw_mx_by_cls: dict[str, list[np.ndarray]] = {}
     raw_my_by_cls: dict[str, list[np.ndarray]] = {}
+    raw_br_by_cls: dict[str, list[np.ndarray]] = {}
     end_mx: list[float] = []
     end_my: list[float] = []
     end_wt: list[float] = []
 
-    for wkb, rcls in road_rows:
+    for wkb, rcls, is_br in road_rows:
         spec = ROAD_LAMP_SPEC.get(rcls)
         if spec is None:
             continue
@@ -361,6 +368,8 @@ def render_point_emitters(
         lines = list(geom.geoms) if geom.geom_type == "MultiLineString" else [geom]
         cls_mx = raw_mx_by_cls.setdefault(rcls, [])
         cls_my = raw_my_by_cls.setdefault(rcls, [])
+        cls_br = raw_br_by_cls.setdefault(rcls, [])
+        is_br_bool = bool(is_br)
         for line in lines:
             coords = np.asarray(line.coords, dtype=np.float64)
             if len(coords) < 2:
@@ -400,6 +409,7 @@ def render_point_emitters(
 
             cls_mx.append(mx)
             cls_my.append(my)
+            cls_br.append(np.full(len(mx), is_br_bool, dtype=bool))
 
     # Vectorized per-road-class corridor availability & lamp-family selection (7 calls instead of 150k!)
     for rcls, mx_parts in raw_mx_by_cls.items():
@@ -408,6 +418,7 @@ def render_point_emitters(
         _, base_flux = ROAD_LAMP_SPEC[rcls]
         mx = np.concatenate(mx_parts)
         my = np.concatenate(raw_my_by_cls[rcls])
+        is_br_arr = np.concatenate(raw_br_by_cls[rcls])
 
         loc_v = _sample_grid_at_mercator(v_obs, mx, my, bounds_3857)
         corr = _neighborhood_field(mx, my, scale_m=620.0, phase=4.3)
@@ -415,6 +426,11 @@ def render_point_emitters(
             avail = np.clip((loc_v - 2.0) / 22.0, 0.0, 1.0)
             lit_prob = np.clip(0.18 + 0.80 * avail + 0.32 * corr, 0.05, 0.96)
             corridor_on = (corr > (0.55 - 1.15 * avail)) | (loc_v > 24.0)
+            # Major water-crossing bridges dilute VIIRS across 500m dark water pixels:
+            # keep lit bridges continuous instead of applying rural highway blackouts.
+            lit_bridge = is_br_arr & (loc_v > 0.6)
+            corridor_on = corridor_on | lit_bridge
+            lit_prob = np.where(lit_bridge, np.maximum(lit_prob, 0.92), lit_prob)
         elif rcls == "secondary":
             avail = np.clip((loc_v - 1.5) / 16.0, 0.0, 1.0)
             lit_prob = np.clip(0.20 + 0.74 * avail + 0.25 * corr, 0.05, 0.94)
@@ -435,13 +451,19 @@ def render_point_emitters(
         keep = corridor_on & (h1 < lit_prob * duty)
         if not np.any(keep):
             continue
-        mx, my, h2, loc_v_k = mx[keep], my[keep], h2[keep], loc_v[keep]
+        mx, my, h2, loc_v_k, br_k = mx[keep], my[keep], h2[keep], loc_v[keep], is_br_arr[keep]
         if rcls in ("motorway", "trunk"):
             rural_damp = np.clip((loc_v_k - 3.0) / 22.0, 0.12, 1.0) * (
                 1.0 + 0.35 * np.clip((loc_v_k - 24.0) / 30.0, 0.0, 1.0)
             )
+            rural_damp = np.where(
+                br_k, np.maximum(rural_damp, 2.15 * np.clip(loc_v_k / 5.0, 0.60, 1.35)), rural_damp
+            )
         elif rcls == "primary":
             rural_damp = np.clip(loc_v_k / 14.0, 0.22, 1.0)
+            rural_damp = np.where(
+                br_k, np.maximum(rural_damp, 1.75 * np.clip(loc_v_k / 5.0, 0.60, 1.25)), rural_damp
+            )
         else:
             rural_damp = 1.0
         jitter = 0.24 + 1.50 * h2**2
@@ -1031,10 +1053,11 @@ def render_point_emitters(
     scaled = out_hdr * (exposure / 1.85) * adaptation[..., None]
     lum = 0.2126 * scaled[..., 0] + 0.7152 * scaled[..., 1] + 0.0722 * scaled[..., 2]
 
-    # Consistent photographic logarithmic response across rural villages, moderate
-    # cities (e.g. Rome), and bright megacities so true VIIRS brightness ratios hold.
-    knee = 12.5 + 3.5 * urban
-    mapped_lum = np.log1p(lum / knee) / np.log1p(300.0 / knee)
+    # High-dynamic-range photographic logarithmic response calibrated to linear ISS RAW
+    # (p90/p50 ≈ 3.2-3.5x): residential grids stay delicate over dark voids while
+    # arterials, downtown cores, ports, and faint rural towns shine cleanly.
+    knee = 14.0 + 14.0 * urban
+    mapped_lum = np.log1p(lum / knee) / np.log1p(205.0 / knee)
     mapped_lum = np.minimum(mapped_lum, 1.25)
 
     # Scale RGB proportionally to preserve rich lamp chromaticity across all midtones,
@@ -1043,10 +1066,10 @@ def render_point_emitters(
     disp = scaled * chroma_scale[..., None]
     desat = np.clip((lum - 75.0) / 340.0, 0.0, 0.68)[..., None]
     disp = disp * (1.0 - desat) + mapped_lum[..., None] * desat
-    # Soft highlight shoulder (keeps peak <= 1.0 cleanly without hard channel clipping)
-    disp = np.clip(disp / (1.0 + 0.25 * np.maximum(disp - 0.75, 0.0)), 0.0, 1.0)
-    # Crisp contrast curve for jet-black voids between lights
-    display_rgb = np.clip(disp, 0.0, 1.0) ** 1.15
+    # Soft highlight shoulder (keeps peak <= 1.0 cleanly without suppressing urban cores)
+    disp = np.clip(disp / (1.0 + 0.08 * np.maximum(disp - 0.80, 0.0)), 0.0, 1.0)
+    # Crisp contrast curve matching real astronaut & flight window dynamic range
+    display_rgb = np.clip(disp, 0.0, 1.0) ** 1.38
 
     # Exact straight-alpha contract: apply a gentle black-floor toe directly to displayed
     # brightness, then set alpha = max(display_rgb) and rgb = display_rgb / alpha so

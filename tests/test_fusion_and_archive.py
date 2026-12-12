@@ -300,3 +300,42 @@ def test_neighborhood_field_is_organic_and_aperiodic() -> None:
     assert mid_peak_frac < 0.08
 
 
+def test_arctic_noise_floor_suppresses_aurora_haze_and_bridge_stays_lit(tmp_path: Path) -> None:
+    """High-latitude 0.85 nW aurora/snow haze renders transparent; lit motorway bridges stay bright."""
+    b_path = tmp_path / "b.parquet"
+    p_path = tmp_path / "p.parquet"
+    r_path = tmp_path / "r.parquet"
+    l_path = tmp_path / "l.parquet"
+
+    con = duckdb.connect()
+    con.execute(
+        f"""
+        COPY (SELECT 0.0 AS lon, 0.0 AS lat, 1.0 AS area_m2, 1.0 AS height_m, '' AS subtype, '' AS bclass WHERE FALSE) TO '{b_path}' (FORMAT PARQUET);
+        COPY (SELECT 0.0 AS lon, 0.0 AS lat, '' AS category, 0.0 AS confidence WHERE FALSE) TO '{p_path}' (FORMAT PARQUET);
+        COPY (SELECT NULL::BLOB AS wkb, '' AS subtype, '' AS lclass WHERE FALSE) TO '{l_path}' (FORMAT PARQUET);
+        """
+    )
+    # 1) Arctic wilderness at 65°N with 0.85 nW snow/aurora floor -> must stay 0 alpha!
+    ak_road = shapely.to_wkb(shapely.LineString([(-149.90, 65.00), (-149.80, 65.05)]))
+    con.execute(
+        f"COPY (SELECT ?::BLOB AS wkb, 'residential' AS class, FALSE AS is_bridge) TO '{r_path}' (FORMAT PARQUET)",
+        [ak_road],
+    )
+    b3857_ak = (*lonlat_to_mercator(-149.95, 64.98), *lonlat_to_mercator(-149.75, 65.08))
+    rad_ak = np.full((128, 128), 0.85, dtype=np.float32)
+    rgba_ak = render_point_emitters(b3857_ak, 128, 128, None, b_path, p_path, r_path, l_path, radiance_nw=rad_ak)
+    assert int(rgba_ak[..., 3].max()) == 0
+
+    # 2) Mid-latitude water-crossing motorway bridge at diluted 7 nW VIIRS -> stays brightly lit!
+    br_road = shapely.to_wkb(shapely.LineString([(-122.24, 37.59), (-122.16, 37.61)]))
+    con.execute(
+        f"COPY (SELECT ?::BLOB AS wkb, 'motorway' AS class, TRUE AS is_bridge) TO '{r_path}' (FORMAT PARQUET)",
+        [br_road],
+    )
+    b3857_br = (*lonlat_to_mercator(-122.26, 37.57), *lonlat_to_mercator(-122.14, 37.63))
+    rad_br = np.full((128, 128), 7.0, dtype=np.float32)
+    rgba_br = render_point_emitters(b3857_br, 128, 128, None, b_path, p_path, r_path, l_path, radiance_nw=rad_br)
+    assert int(rgba_br[..., 3].max()) > 90
+
+
+

@@ -174,6 +174,15 @@ class OvertureFetcher:
                   SELECT
                     ST_AsWKB(geometry) AS wkb,
                     class,
+                    COALESCE(
+                      list_bool_or(
+                        list_transform(
+                          COALESCE(road_flags, []),
+                          lambda f: list_contains(COALESCE(f."values", []), 'is_bridge')
+                        )
+                      ),
+                      FALSE
+                    ) AS is_bridge,
                     xmin,
                     ymin,
                     xmax,
