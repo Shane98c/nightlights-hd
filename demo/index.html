@@ -183,7 +183,7 @@ map.on("load", async () => {
         const issJumps = document.getElementById("issJumps");
         issScenes.forEach((sc) => {
           const sid = "iss-src-" + sc.id;
-          map.addSource(sid, { type: "image", url: "./iss/" + sc.file + "?v=3", coordinates: sc.coordinates });
+          map.addSource(sid, { type: "image", url: "./iss/" + sc.file + "?v=4", coordinates: sc.coordinates });
           map.addLayer({ id: "iss-" + sc.id, type: "raster", source: sid, layout: { visibility: "none" }, paint: { "raster-opacity": currentOpacity, "raster-fade-duration": 0 } }, beforeId);
           const b = document.createElement("button");
           b.textContent = sc.name;

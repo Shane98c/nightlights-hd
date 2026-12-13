@@ -1077,3 +1077,36 @@ def test_parallel_overviews_and_webp_export_match_serial_and_viirs_floor_conserv
         ds.attrs["add_offset"] = 0.0
     bounds = (*lonlat_to_mercator(0.5, 50.1), *lonlat_to_mercator(9.5, 59.9))
     assert vp.has_lit_pixels(bounds) is True
+
+
+def test_southern_hemisphere_aurora_floor_and_viewer_alt_header() -> None:
+    """Southern Ocean aurora australis floor starts below -48 deg without affecting NZ,
+    and viewer --alt-pmtiles uses the alternate archive's own zoom bounds and label."""
+    from nightlights_hd.viirs import viirs_noise_floor_nw
+    from nightlights_hd.viewer import _build_viewer_html
+
+    assert viirs_noise_floor_nw(-46.4) == 0.50
+    assert viirs_noise_floor_nw(-55.0) > 1.05
+    assert viirs_noise_floor_nw(-60.0) == pytest.approx(1.35)
+
+    primary = {
+        "min_lon_e7": -1800000000,
+        "min_lat_e7": -600000000,
+        "max_lon_e7": 1800000000,
+        "max_lat_e7": 750000000,
+        "min_zoom": 0,
+        "max_zoom": 12,
+    }
+    alt = {**primary, "min_zoom": 2, "max_zoom": 8}
+    html_text = _build_viewer_html(
+        "primary.pmtiles",
+        primary,
+        "2026-12-10",
+        alt_label="Custom Alt",
+        alt_header=alt,
+    ).decode("utf-8")
+    assert "minzoom: 2" in html_text
+    assert "maxzoom: 8" in html_text
+    assert "Overture Maps / OSM (Custom Alt)" in html_text
+    assert "ISS low-zoom" not in html_text
+    assert "eol.jsc.nasa.gov" in html_text

@@ -745,6 +745,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         host=args.host,
         port=args.port,
         nasa_latest_date=args.nasa_date,
+        alt_archive_path=Path(args.alt_pmtiles) if args.alt_pmtiles else None,
+        alt_label=args.alt_label,
     )
     return 0
 
@@ -851,6 +853,16 @@ def main(argv: list[str] | None = None) -> int:
         "--nasa-date",
         default=None,
         help="Optional YYYY-MM-DD date for the NASA GIBS NOAA-21 comparison layer (default: 2 days ago).",
+    )
+    p_serve.add_argument(
+        "--alt-pmtiles",
+        default=None,
+        help="Optional secondary .pmtiles archive to toggle against the primary archive.",
+    )
+    p_serve.add_argument(
+        "--alt-label",
+        default="HD (ISS)",
+        help="Button label for the secondary --alt-pmtiles layer (default: 'HD (ISS)').",
     )
     p_serve.set_defaults(func=cmd_serve)
 

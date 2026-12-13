@@ -348,8 +348,13 @@ def build_viirs_low_zoom_overviews(
             _, miny6, _, maxy6 = tile_bounds_mercator(6, tx6, ty6)
             _, s_lat6 = mercator_to_lonlat(0.0, miny6)
             _, n_lat6 = mercator_to_lonlat(0.0, maxy6)
-            # Conservative min latitude floor inside the z6 cell so no southern edge town is missed.
-            min_rad6 = viirs_noise_floor_nw(min(abs(s_lat6), abs(n_lat6))) + NATIVE_NOISE_MARGIN_NW + 0.02
+            # Conservative min latitude floor inside the z6 cell so no equatorward edge town is missed.
+            min_floor6 = (
+                0.50
+                if (s_lat6 <= 0.0 <= n_lat6)
+                else min(viirs_noise_floor_nw(s_lat6), viirs_noise_floor_nw(n_lat6))
+            )
+            min_rad6 = min_floor6 + NATIVE_NOISE_MARGIN_NW + 0.02
             if not viirs_provider.has_lit_pixels(tile_bounds_mercator(6, tx6, ty6), min_radiance_nw=min_rad6):
                 continue
             for dy in range(4):

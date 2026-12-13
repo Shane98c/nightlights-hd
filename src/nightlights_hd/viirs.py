@@ -58,9 +58,12 @@ def _retry_delay(attempt: int, retry_after: str | None) -> float:
 def viirs_noise_floor_nw(center_lat: float) -> float:
     """Latitude-aware VIIRS sensor/aurora noise floor in nW/cm^2/sr.
 
-    ~0.50 nW across mid-latitudes (<=52 deg), ramping smoothly to ~1.15 nW above 66 deg
-    to suppress high-latitude auroral and snow-albedo background haze in VNP46A4.
+    ~0.50 nW across mid-latitudes, ramping smoothly to ~1.15 nW above 66 deg N (aurora
+    borealis / snow albedo) and starting earlier below -48 deg S (up to ~1.35 nW at
+    -58 deg S) to suppress the equatorward-offset Southern Ocean aurora australis oval.
     """
+    if center_lat < -48.0:
+        return 0.50 + 0.85 * float(np.clip((-center_lat - 48.0) / 10.0, 0.0, 1.0))
     return 0.50 + 0.65 * float(np.clip((abs(center_lat) - 52.0) / 14.0, 0.0, 1.0))
 
 
@@ -486,8 +489,12 @@ class Vnp46a4Provider(ViirsProvider):
         if min_radiance_nw is None:
             # Conservative minimum noise floor across [south, north] so a coarse chunk
             # screen never skips a lower-latitude lit block inside the chunk.
-            min_abs_lat = 0.0 if (south <= 0.0 <= north) else min(abs(south), abs(north))
-            min_radiance_nw = viirs_noise_floor_nw(min_abs_lat) + 0.30
+            min_floor = (
+                0.50
+                if (south <= 0.0 <= north)
+                else min(viirs_noise_floor_nw(south), viirs_noise_floor_nw(north))
+            )
+            min_radiance_nw = min_floor + 0.30
         h0 = max(0, min(35, int(math.floor((west + 180.0) / 10.0))))
         h1 = max(0, min(35, int(math.floor((east - 1e-9 + 180.0) / 10.0))))
         v0 = max(0, min(17, int(math.floor((90.0 - north) / 10.0))))

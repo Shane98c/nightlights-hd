@@ -13,6 +13,7 @@ from pathlib import Path
 from pmtiles.reader import MmapSource, Reader
 
 TILE_RE = re.compile(r"^/(?:nightlights/)?(\d+)/(\d+)/(\d+)\.webp$")
+ALT_TILE_RE = re.compile(r"^/alt/(\d+)/(\d+)/(\d+)\.webp$")
 ISS_RE = re.compile(r"^/iss/([a-z0-9_]+\.webp)$")
 
 
@@ -52,6 +53,8 @@ def _build_viewer_html(
     header: dict,
     nasa_latest_date: str,
     iss_overlays: list[dict] | None = None,
+    alt_label: str | None = None,
+    alt_header: dict | None = None,
 ) -> bytes:
     west = header["min_lon_e7"] / 1e7
     south = header["min_lat_e7"] / 1e7
@@ -63,13 +66,23 @@ def _build_viewer_html(
     init_zoom = 2.6 if span_deg > 120 else (4.2 if span_deg > 35 else (6.1 if span_deg > 6 else 9.8))
     min_zoom = int(header.get("min_zoom", 0))
     max_zoom = int(header.get("max_zoom", 12))
+    alt_min_zoom = int((alt_header or header).get("min_zoom", min_zoom))
+    alt_max_zoom = int((alt_header or header).get("max_zoom", max_zoom))
+    safe_alt_attr = html.escape(
+        f"NASA Black Marble VNP46A4 · Overture Maps / OSM ({alt_label})" if alt_label else ""
+    )
 
     iss_list = iss_overlays or []
     safe_name = html.escape(archive_name)
     iss_json = json.dumps(iss_list)
     latest_year = nasa_latest_date[:4]
     has_iss = len(iss_list) > 0
-    seg_cols = 5 if has_iss else 4
+    has_alt = bool(alt_label)
+    total_btns = 4 + (1 if has_iss else 0) + (1 if has_alt else 0)
+    seg_cols = 3 if total_btns >= 6 else total_btns
+    alt_btn_html = (
+        f'<button data-mode="alt">{html.escape(alt_label)}</button>' if alt_label else ""
+    )
     iss_btn_html = '<button data-mode="iss">ISS</button>' if has_iss else ""
 
     doc = f"""<!doctype html>
@@ -103,6 +116,7 @@ def _build_viewer_html(
     user-select: none; -webkit-user-select: none; touch-action: manipulation;
   }}
   .seg button.active {{ background: rgba(52,211,153,0.22); border-color: rgba(52,211,153,0.7); color: #fff; }}
+  .seg button[data-mode="alt"].active {{ background: rgba(56,189,248,0.24); border-color: rgba(56,189,248,0.78); color: #fff; }}
   .seg button[data-mode="iss"].active {{ background: rgba(245,158,11,0.26); border-color: rgba(245,158,11,0.8); color: #fff; }}
   .seg button:hover, .chips button:hover {{ background: rgba(255,255,255,0.14); }}
   .sec {{ margin-top: 10px; padding-top: 9px; border-top: 1px solid rgba(255,255,255,0.09); }}
@@ -132,6 +146,7 @@ def _build_viewer_html(
   <div class="hud-body">
     <div class="seg" id="modeSeg">
       <button data-mode="hd" class="active">HD 2025</button>
+      {alt_btn_html}
       {iss_btn_html}
       <button data-mode="nasa">NASA {latest_year}</button>
       <button data-mode="gibs">GIBS 2016</button>
@@ -188,6 +203,7 @@ function applyLayerState() {{
     map.setPaintProperty(id, "raster-opacity", currentOpacity);
   }};
   setLayer("nl-hd", effMode === "hd");
+  setLayer("nl-alt", effMode === "alt");
   setLayer("nl-nasa", effMode === "nasa");
   setLayer("nl-gibs", effMode === "gibs");
   ISS_SCENES.forEach((sc) => setLayer("iss-" + sc.id, effMode === "iss"));
@@ -235,7 +251,7 @@ map.on("load", () => {{
     tileSize: 256,
     minzoom: {min_zoom},
     maxzoom: {max_zoom},
-    attribution: "NASA Black Marble VNP46A4 (2025) · Overture Maps / OSM"
+    attribution: "NASA Black Marble VNP46A4 (2025) · Overture Maps / OSM · ISS photos: Earth Science and Remote Sensing Unit, NASA JSC (eol.jsc.nasa.gov)"
   }});
   map.addSource("nightlightsGibs", {{
     type: "raster",
@@ -253,12 +269,23 @@ map.on("load", () => {{
   map.addLayer({{ id: "nl-gibs", type: "raster", source: "nightlightsGibs", layout: {{ visibility: "none" }}, paint: {{ "raster-opacity": 0.85, "raster-fade-duration": 200 }} }}, beforeId);
   map.addLayer({{ id: "nl-nasa", type: "raster", source: "nightlightsNasaLatest", layout: {{ visibility: "none" }}, paint: {{ "raster-opacity": 0.90, "raster-fade-duration": 200 }} }}, beforeId);
   map.addLayer({{ id: "nl-hd", type: "raster", source: "nightlightsHd", paint: {{ "raster-opacity": currentOpacity, "raster-fade-duration": 200 }} }}, beforeId);
+  if ({str(has_alt).lower()}) {{
+    map.addSource("nightlightsAlt", {{
+      type: "raster",
+      tiles: [window.location.origin + "/alt/{{z}}/{{x}}/{{y}}.webp"],
+      tileSize: 256,
+      minzoom: {alt_min_zoom},
+      maxzoom: {alt_max_zoom},
+      attribution: "{safe_alt_attr}"
+    }});
+    map.addLayer({{ id: "nl-alt", type: "raster", source: "nightlightsAlt", layout: {{ visibility: "none" }}, paint: {{ "raster-opacity": currentOpacity, "raster-fade-duration": 200 }} }}, beforeId);
+  }}
 
   ISS_SCENES.forEach((sc) => {{
     const sid = "iss-src-" + sc.id;
     map.addSource(sid, {{
       type: "image",
-      url: window.location.origin + "/iss/" + sc.file + "?v=3",
+      url: window.location.origin + "/iss/" + sc.file + "?v=4",
       coordinates: sc.coordinates,
     }});
     map.addLayer({{
@@ -325,6 +352,8 @@ def serve_pmtiles(
     port: int = 8787,
     nasa_latest_date: str | None = None,
     iss_dir: Path | None = None,
+    alt_archive_path: Path | None = None,
+    alt_label: str = "HD (ISS)",
 ) -> None:
     """Serve an interactive MapLibre viewer + WebP tile endpoint + ISS overlays for a PMTiles archive."""
     if not archive_path.exists():
@@ -333,6 +362,14 @@ def serve_pmtiles(
     latest_date = nasa_latest_date or (date.today() - timedelta(days=2)).isoformat()
     fh = archive_path.open("rb")
     reader = Reader(MmapSource(fh))
+    alt_fh = None
+    alt_reader = None
+    if alt_archive_path is not None:
+        if not alt_archive_path.exists():
+            fh.close()
+            raise FileNotFoundError(f"Alternate PMTiles archive not found: {alt_archive_path}")
+        alt_fh = alt_archive_path.open("rb")
+        alt_reader = Reader(MmapSource(alt_fh))
     header = reader.header()
     bounds = (
         header["min_lon_e7"] / 1e7,
@@ -342,7 +379,15 @@ def serve_pmtiles(
     )
     resolved_iss_dir = iss_dir if iss_dir is not None else _default_iss_dir()
     iss_overlays = _load_iss_overlays(resolved_iss_dir, bounds)
-    viewer_html = _build_viewer_html(archive_path.name, header, latest_date, iss_overlays)
+    alt_header = alt_reader.header() if alt_reader is not None else None
+    viewer_html = _build_viewer_html(
+        archive_path.name,
+        header,
+        latest_date,
+        iss_overlays,
+        alt_label=alt_label if alt_reader is not None else None,
+        alt_header=alt_header,
+    )
 
     class Handler(BaseHTTPRequestHandler):
         def _serve(self, head_only: bool) -> None:
@@ -371,6 +416,25 @@ def serve_pmtiles(
                     if not head_only:
                         self.wfile.write(blob)
                     return
+
+            alt_match = ALT_TILE_RE.match(path) if alt_reader is not None else None
+            if alt_match and alt_reader is not None:
+                z, x, y = int(alt_match.group(1)), int(alt_match.group(2)), int(alt_match.group(3))
+                data = alt_reader.get(z, x, y)
+                if not data:
+                    self.send_response(404)
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/webp")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                if not head_only:
+                    self.wfile.write(data)
+                return
 
             match = TILE_RE.match(path)
             if not match:
@@ -405,8 +469,9 @@ def serve_pmtiles(
             sys.stdout.flush()
 
     server = ThreadingHTTPServer((host, port), Handler)
+    alt_note = f" + alt {alt_archive_path} ({alt_label})" if alt_archive_path else ""
     iss_note = f" + {len(iss_overlays)} ISS photo overlay(s)" if iss_overlays else ""
-    print(f"Serving {archive_path}{iss_note} on http://{host}:{port}/", flush=True)
+    print(f"Serving {archive_path}{alt_note}{iss_note} on http://{host}:{port}/", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -414,3 +479,5 @@ def serve_pmtiles(
     finally:
         server.server_close()
         fh.close()
+        if alt_fh is not None:
+            alt_fh.close()

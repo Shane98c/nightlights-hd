@@ -1,6 +1,6 @@
 # nightlights-hd
 
-Reproducible pipeline for generating **photorealistic, high-resolution (`z0–z12`, ~30 m) global nighttime lights** as a single **PMTiles v3** WebP archive suitable for MapLibre, Mapbox, QGIS, and public distribution on [Source Cooperative](https://source.coop/).
+Reproducible pipeline for generating **photorealistic, high-resolution (`z0–z12`, ~30 m) global nighttime lights (`60°S–75°N`)** as a single **PMTiles v3** WebP archive suitable for MapLibre, Mapbox, QGIS, and public distribution on [Source Cooperative](https://source.coop/).
 
 ![nightlights-hd hero comparison: 500 m Black Marble to ~30 m photorealistic nighttime lights vs. NASA ISS-73](docs/figures/01-hero-las-vegas-vs-iss.png)
 
@@ -28,7 +28,7 @@ Verified against **11 projective-homography-georeferenced NASA ISS astronaut pho
 
 ![Global validation across homography-locked and human-GCP-georeferenced ISS photography](docs/figures/02-global-iss-validation.png)
 
-*Astronaut reference imagery courtesy of Earth Science and Remote Sensing Unit, NASA Johnson Space Center (`ISS030`, `ISS034`, `ISS040`, `ISS064`, `ISS068`, `ISS072`, `ISS073`, Public Domain), with human ground-control points from [Cities at Night](https://zenodo.org/records/7686421) (`CC-BY-4.0`).*
+*Astronaut reference imagery courtesy of the [Earth Science and Remote Sensing Unit, NASA Johnson Space Center](https://eol.jsc.nasa.gov/) (`ISS030`, `ISS034`, `ISS040`, `ISS063`, `ISS064`, `ISS065`, `ISS066`, `ISS067`, `ISS068`, `ISS069`, `ISS070`, `ISS072`, `ISS073`, Public Domain), with human ground-control points from [Cities at Night](https://zenodo.org/records/7686421) (`CC-BY-4.0`).*
 
 ### Known limitations
 
@@ -84,7 +84,7 @@ After an interruption, repeat the command with `--resume` and the same rendering
 
 ### 4. Interactive demo & local viewer
 
-Launch the built-in MapLibre GL JS viewer (OpenFreeMap Dark, zero API key) to inspect any local `.pmtiles` archive across `z0–z12`, toggle live against **NASA GIBS NOAA-21 (latest daily BRDF-corrected Black Marble)** and **NASA GIBS 2016**, and **compare directly against 14 georeferenced NASA ISS astronaut photos** across 5 continents (Las Vegas, SF Bay, Los Angeles, New York, Chicago, Denver, Paris, Rome, Madrid, Cairo, Tokyo, Seoul, São Paulo, Johannesburg, bundled in [`demo/iss/`](demo/iss/)):
+Launch the built-in MapLibre GL JS viewer (OpenFreeMap Dark, zero API key) to inspect any local `.pmtiles` archive across `z0–z12`, toggle live against **NASA GIBS NOAA-21 (latest daily BRDF-corrected Black Marble)** and **NASA GIBS 2016**, and **compare directly against 22 georeferenced NASA ISS astronaut photos across all 6 inhabited continents** (Las Vegas, SF Bay, Los Angeles, Denver, Chicago, New York, São Paulo, Buenos Aires, London, Paris, Madrid, Berlin, Rome, Istanbul, Cairo, Johannesburg, Mumbai, Singapore, Hong Kong, Seoul, Tokyo, and Melbourne, bundled in [`demo/iss/`](demo/iss/) courtesy of the [Earth Science and Remote Sensing Unit, NASA Johnson Space Center](https://eol.jsc.nasa.gov/)):
 
 ```bash
 uv run nightlights-hd serve dist/nightlights-hd-2025-z12.pmtiles --port 8787
