@@ -88,7 +88,7 @@ class OvertureFetcher:
         cache_dir: Path | None = None,
         prebuilt_prefix: Path | None = None,
         duckdb_memory_limit: str = "3GB",
-        duckdb_threads: int = 2,
+        duckdb_threads: int = 6,
     ) -> None:
         self.release = release
         self.cache_dir = (cache_dir or Path("cache")) / "overture" / release
@@ -358,8 +358,8 @@ class OvertureFetcher:
 
         if not land_path.exists():
             # Only fetch Overture coastline land polygons from S3 if this chunk actually
-            # contains an explicit port/harbour/terminal/railway yard or an industrial/works
-            # polygon near a pier/quay; otherwise write an empty 0-row schema-valid file.
+            # contains a coastal port/harbour/terminal or an industrial/works polygon near
+            # a pier/quay (inland railway yards sit on land and never span harbor channels).
             needs_land = True
             try:
                 res = con.execute(
@@ -367,7 +367,7 @@ class OvertureFetcher:
                     SELECT
                       EXISTS (
                         SELECT 1 FROM read_parquet('{l_path}')
-                        WHERE lclass IN ('port', 'harbour', 'terminal', 'railway')
+                        WHERE lclass IN ('port', 'harbour', 'terminal')
                       )
                       OR EXISTS (
                         SELECT 1

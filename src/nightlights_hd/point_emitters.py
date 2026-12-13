@@ -1008,9 +1008,10 @@ def render_point_emitters(
     # coastal industrial/port polygons. Uses STRtree + prepared original polygons (26x faster
     # than unary_union) and distinguishes "missing optional land file" from "valid empty
     # land file over open water" to prevent empty-land block seams.
+    has_coastal_lu = any(lcls != "railway" for _, lcls in eligible_lu)
     land_tree = None
     land_all_water = False
-    if eligible_lu and land_parquet is not None and Path(land_parquet).exists():
+    if has_coastal_lu and land_parquet is not None and Path(land_parquet).exists():
         land_rows = con.execute(
             f"""
             SELECT wkb FROM read_parquet('{land_parquet}')
@@ -1029,7 +1030,7 @@ def render_point_emitters(
             land_all_water = True
 
     if land_all_water:
-        eligible_lu = []
+        eligible_lu = [(g, c) for g, c in eligible_lu if c == "railway"]
 
     for geom, lcls in eligible_lu:
         is_port = lcls in PORT_YARD_CLASSES
@@ -1037,7 +1038,7 @@ def render_point_emitters(
         is_ind_lu = not (is_port or is_rail)
         step_m = 66.0 if is_port else (72.0 if is_ind_lu else 80.0)
         for mmx, mmy in _floodlight_strips(geom, bounds_3857, step_m, 14.0, 0.90):
-            if land_tree is not None:
+            if land_tree is not None and not is_rail:
                 mlon = (mmx / ORIGIN_SHIFT) * 180.0
                 mlat = np.degrees(2.0 * np.arctan(np.exp((mmy / ORIGIN_SHIFT) * math.pi)) - math.pi / 2.0)
                 pt_idx, _ = land_tree.query(shapely.points(mlon, mlat), predicate="intersects")
