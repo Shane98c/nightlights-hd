@@ -47,15 +47,13 @@ def downsample_quad(
     tr: np.ndarray | None,
     bl: np.ndarray | None,
     br: np.ndarray | None,
-    target_z: int | None = None,
 ) -> np.ndarray:
     """Downsample up to four 256x256 RGBA child tiles into one 256x256 parent tile.
 
     Uses pure flux-conserving linear-light (gamma 2.2) 2x2 averaging so high-zoom city
     detail stays crisp and warm-chromatic without ever amplifying isolated pixels, shifting
-    grayscale neutrality, or compounding exposure across zoom levels.
+    neutral chromaticity, or compounding exposure across zoom levels.
     """
-    _ = target_z  # Retained for signature compatibility; exposure is never compounded recursively.
     canvas = np.zeros((TILE_SIZE * 2, TILE_SIZE * 2, 4), dtype=np.uint8)
     if tl is not None:
         canvas[:TILE_SIZE, :TILE_SIZE] = tl
@@ -198,11 +196,10 @@ class TileStageDB:
             self._insert_tiles(tiles)
 
     def build_overviews(
-        self, max_zoom: int, min_zoom: int = 0, webp_quality: int = 86, *,
+        self, max_zoom: int, min_zoom: int = 0, *,
         output_path: Path | None = None,
         viirs_provider: Any = None,
         bounds: tuple[float, float, float, float] | None = None,
-        palette: str = "warm",
         workers: int | None = None,
     ) -> dict[int, int]:
         """Build overview pyramid from max_zoom down to min_zoom.
@@ -257,7 +254,6 @@ class TileStageDB:
                 kids.get((1, 0)),
                 kids.get((0, 1)),
                 kids.get((1, 1)),
-                target_z=target_z,
             )
             if parent_rgba[..., 3].max() < 2:
                 return None
@@ -325,7 +321,6 @@ class TileStageDB:
                 bounds=bounds,
                 max_zoom=max_zoom,
                 min_zoom=min_zoom,
-                palette=palette,
             )
             counts.update(viirs_counts)
 

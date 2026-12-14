@@ -227,7 +227,6 @@ def reduce_radiance_quad(
 def radiance_to_rgba(
     rad_nw: np.ndarray,
     *,
-    palette: str = "warm",
     knee: float = DEFAULT_VIIRS_KNEE_NW,
     sat: float = DEFAULT_VIIRS_SAT_NW,
     gamma_power: float = DEFAULT_VIIRS_GAMMA,
@@ -241,14 +240,6 @@ def radiance_to_rgba(
     out = np.zeros((rad_nw.shape[0], rad_nw.shape[1], 4), dtype=np.uint8)
     transparent = v < (2.0 / 255.0)
     alpha_u8 = np.where(transparent, 0, np.round(v * 255.0)).astype(np.uint8)
-
-    if palette == "gray":
-        white = np.where(transparent, 0, 255).astype(np.uint8)
-        out[..., 0] = white
-        out[..., 1] = white
-        out[..., 2] = white
-        out[..., 3] = alpha_u8
-        return out
 
     # Warm palette matched empirically to z12 city chromaticity:
     # outskirts/small towns (warm amber-gold) -> mid urban (warm ivory) -> bright core (warm cream-white).
@@ -320,7 +311,6 @@ def build_viirs_low_zoom_overviews(
     bounds: tuple[float, float, float, float],
     max_zoom: int,
     min_zoom: int = 0,
-    palette: str = "warm",
 ) -> dict[int, int]:
     """Populate z9-z0 in TileStageDB using native area-weighted VNP46A4 radiance.
 
@@ -392,7 +382,7 @@ def build_viirs_low_zoom_overviews(
             emit_rgba = decode_tile_rgba(staged_z9[(x9, y9)]) if (x9, y9) in staged_z9 else None
             rad9 = render_viirs_radiance_tile(viirs_provider, 9, x9, y9, bounds=bounds)
             viirs_rgba = (
-                radiance_to_rgba(rad9, palette=palette, toe_nw=toe9)
+                radiance_to_rgba(rad9, toe_nw=toe9)
                 if float(rad9.max()) > toe9
                 else None
             )
@@ -436,7 +426,7 @@ def build_viirs_low_zoom_overviews(
                 ).fetchone()
                 emit_rgba = decode_tile_rgba(row[0]) if row is not None else None
                 viirs_rgba = (
-                    radiance_to_rgba(rad8, palette=palette, toe_nw=toe8)
+                    radiance_to_rgba(rad8, toe_nw=toe8)
                     if float(rad8.max()) > toe8
                     else None
                 )
@@ -470,7 +460,7 @@ def build_viirs_low_zoom_overviews(
                             "SELECT data FROM tiles WHERE z = 7 AND x = ? AND y = ?", (x7, y7)
                         ).fetchone()
                         emit7 = decode_tile_rgba(row7[0]) if row7 is not None else None
-                        viirs7 = radiance_to_rgba(rad7, palette=palette, toe_nw=toe7)
+                        viirs7 = radiance_to_rgba(rad7, toe_nw=toe7)
                         rgba7 = blend_emitter_and_viirs(emit7, viirs7, w7)
                         if rgba7[..., 3].max() >= 2:
                             batch7.append((7, x7, y7, encode_tile_png(rgba7)))
@@ -484,7 +474,7 @@ def build_viirs_low_zoom_overviews(
             if float(rad6.max()) > 0.0:
                 pyr_z6[(x6, y6)] = rad6
                 if min_zoom <= 6 < max_zoom:
-                    rgba6 = radiance_to_rgba(rad6, palette=palette)
+                    rgba6 = radiance_to_rgba(rad6)
                     if rgba6[..., 3].max() >= 2:
                         batch6.append((6, x6, y6, encode_tile_png(rgba6)))
 
@@ -515,7 +505,7 @@ def build_viirs_low_zoom_overviews(
             rad = reduce_radiance_quad(z + 1, px, py, cur_rad)
             if float(rad.max()) > 0.0:
                 nxt_rad[(px, py)] = rad
-                rgba = radiance_to_rgba(rad, palette=palette)
+                rgba = radiance_to_rgba(rad)
                 if rgba[..., 3].max() >= 2:
                     batch.append((z, px, py, encode_tile_png(rgba)))
         if batch:

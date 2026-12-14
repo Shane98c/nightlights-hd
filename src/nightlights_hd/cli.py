@@ -104,7 +104,6 @@ def process_emitters_block(
     viirs_provider: ViirsProvider,
     overture_fetcher: OvertureFetcher,
     exposure: float,
-    webp_quality: int,
     margin_px: int | None = None,
 ) -> list[tuple[int, int, int, bytes]]:
     """Render a seamless block of tiles using radiance-conserving discrete point emitters."""
@@ -187,7 +186,6 @@ def _worker_run_block(job: dict) -> tuple[str, list[tuple[int, int, int, bytes]]
         viirs_provider=viirs_provider,
         overture_fetcher=ov,
         exposure=args.exposure,
-        webp_quality=args.webp_quality,
     )
     return block_id, tiles
 
@@ -471,7 +469,6 @@ def cmd_build(args: argparse.Namespace) -> int:
                     viirs_provider=viirs_provider,
                     overture_fetcher=ov,
                     exposure=args.exposure,
-                    webp_quality=args.webp_quality,
                 )
                 db.commit_block(block_id, tiles)
                 written += len(tiles)
@@ -485,11 +482,9 @@ def cmd_build(args: argparse.Namespace) -> int:
         zoom_counts = db.build_overviews(
             max_zoom,
             min_zoom,
-            webp_quality=args.webp_quality,
             output_path=output_path,
             viirs_provider=viirs_provider,
             bounds=bbox,
-            palette="warm",
             workers=args.workers,
         )
         print("  Tile counts by zoom:", zoom_counts)

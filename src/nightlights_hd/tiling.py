@@ -3,17 +3,9 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
 
 ORIGIN_SHIFT = 20037508.342789244
 MAX_LAT = 85.05112877980659
-
-
-@dataclass(frozen=True)
-class TileCoord:
-    z: int
-    x: int
-    y: int
 
 
 def clamp_lat(lat: float) -> float:
@@ -53,14 +45,6 @@ def tile_bounds_mercator(z: int, x: int, y: int) -> tuple[float, float, float, f
     maxy = ORIGIN_SHIFT - y * tile_span
     miny = maxy - tile_span
     return minx, miny, maxx, maxy
-
-
-def tile_bounds_wgs84(z: int, x: int, y: int) -> tuple[float, float, float, float]:
-    """Return (west, south, east, north) in EPSG:4326 degrees."""
-    minx, miny, maxx, maxy = tile_bounds_mercator(z, x, y)
-    west, south = mercator_to_lonlat(minx, miny)
-    east, north = mercator_to_lonlat(maxx, maxy)
-    return west, south, east, north
 
 
 def tile_range_for_bbox(
