@@ -21,8 +21,6 @@ NASA Black Marble (`VNP46A4`) is ~500 m per pixel (`~z8`). At city or flight-alt
 2. **Local VIIRS radiance conservation:** linear HDR emitter flux is conserved against native `VNP46A4` radiance via damped local iterations, with hard dark-terrain gating and latitude-aware auroral floors (`>52°N`, `<-48°S`).
 3. **Optics & low-zoom pyramid (`z0–z9`):** HDR RGB is convolved with a sharp flight-altitude PSF and tone-mapped to straight-alpha RGBA. `z12 → z10` overviews downsample in linear light (`γ = 2.2`). `z0–z6` are aggregated directly from stitched `VNP46A4` granules using spherical area weights (`cos²(lat)`) and blended across `z9 → z7`.
 
-Use `--mode dasymetric` (`VNP46A4` + ESA WorldCover 10 m, `CC-BY-4.0`) if you need to avoid ODbL inputs.
-
 ## Validation
 
 ![Global validation: nightlights-hd v2 PMTiles vs. NASA ISS photography](docs/figures/02-global-iss-validation.png)
@@ -53,7 +51,6 @@ Uses public NASA GIBS NOAA-21 and Overture Maps GeoParquet on AWS S3:
 ```bash
 uv run nightlights-hd build \
   --bbox=-122.54,37.50,-122.06,37.90 \
-  --mode emitters \
   --min-zoom 0 --max-zoom 12 \
   --viirs-source gibs \
   --workers 4 \
@@ -69,7 +66,6 @@ export EARTHDATA_TOKEN="your-earthdata-bearer-token"
 
 uv run nightlights-hd build \
   --global \
-  --mode emitters \
   --min-zoom 0 --max-zoom 12 \
   --viirs-source vnp46a4 \
   --year 2025 \
@@ -92,9 +88,7 @@ uv run nightlights-hd render-preview dist/nightlights-hd-2025-v2-z12.pmtiles \
 
 ## Data Sources & Licensing
 
-| Mode | Inputs | Output License |
-| --- | --- | --- |
-| `--mode emitters` (default) | NASA Black Marble `VNP46A4` (Public Domain) + Overture Maps (`buildings`, `places`, `transportation`, `land_use`, `infrastructure`, `land`) | **ODbL-1.0** |
-| `--mode dasymetric` | NASA Black Marble `VNP46A4` (Public Domain) + ESA WorldCover 2021 10 m (`CC-BY-4.0`) | **CC-BY-4.0** |
-
-Code in this repository is licensed under the **MIT License**.
+- **NASA Black Marble (`VNP46A4`):** Public Domain
+- **Overture Maps (`buildings`, `places`, `transportation`, `land_use`, `infrastructure`, `land`):** `CDLA-Permissive-2.0` and `ODbL-1.0`
+- **Generated tiles:** `ODbL-1.0` (contains OSM-derived Overture features)
+- **Code:** MIT License

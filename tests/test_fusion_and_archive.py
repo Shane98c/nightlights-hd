@@ -1,4 +1,4 @@
-"""Unit tests for tiling, point-emitter physics, dasymetric fusion, and PMTiles round-trip."""
+"""Unit tests for tiling, point-emitter physics, VIIRS overviews, and PMTiles round-trip."""
 
 from __future__ import annotations
 
@@ -31,7 +31,6 @@ from nightlights_hd.archive import (
     inspect_pmtiles,
     read_pmtiles_tile,
 )
-from nightlights_hd.fusion import encode_rgba, fuse_nightlights
 from nightlights_hd.overture import OvertureFetcher
 from nightlights_hd.point_emitters import (
     POI_EXACT_WEIGHTS,
@@ -44,7 +43,6 @@ from nightlights_hd.tiling import (
     lonlat_to_mercator,
     tile_bounds_wgs84,
     tile_range_for_bbox,
-    worldcover_tile_ids_for_bbox,
 )
 from nightlights_hd.viirs import Vnp46a4Provider, tonemap_radiance
 
@@ -57,7 +55,6 @@ def test_tiling_math_san_francisco() -> None:
     assert w <= bbox[0] <= e
     assert s <= bbox[3] <= n
     assert 50.0 < ground_resolution_m(37.7, 11) < 70.0
-    assert worldcover_tile_ids_for_bbox(bbox) == ["N36W123"]
 
 
 def test_tonemap_radiance_monotonic_and_bounded() -> None:
@@ -66,22 +63,6 @@ def test_tonemap_radiance_monotonic_and_bounded() -> None:
     assert mapped[0] == 0.0
     assert mapped[1] == 0.0
     assert 0.0 < mapped[2] < mapped[3] < mapped[4] < mapped[5] <= 1.0
-
-
-def test_fusion_concentrates_light_on_urban_and_clears_water() -> None:
-    h, w = 128, 128
-    viirs = np.full((h, w), 0.7, dtype=np.float32)
-    prior = np.zeros((h, w), dtype=np.float32)
-    water = np.ones((h, w), dtype=np.float32)
-    prior[:, 64:] = 1.0
-    water[:, 64:] = 0.0
-    roads = np.zeros((h, w), dtype=np.float32)
-    roads[62:66, :] = 1.0
-
-    fused = fuse_nightlights(viirs, prior, water, pixel_size_m=60.0, road_prior=roads)
-    assert float(fused[10:40, 10:40].mean()) < 0.01
-    assert float(fused[10:40, 80:115].mean()) > 0.45
-    assert float(fused[63:65, 10:50].mean()) > 0.20
 
 
 def test_point_emitters_lights_terminal_and_keeps_runway_and_dark_viirs_clear(
@@ -152,9 +133,8 @@ def test_pmtiles_roundtrip_and_overviews(tmp_path: Path) -> None:
     out_pm = tmp_path / "out.pmtiles"
     db = TileStageDB(stage)
     try:
-        intensity = np.zeros((256, 256), dtype=np.float32)
-        intensity[64:192, 64:192] = 0.85
-        rgba = encode_rgba(intensity, palette="warm")
+        rgba = np.zeros((256, 256, 4), dtype=np.uint8)
+        rgba[64:192, 64:192] = (255, 232, 185, 217)
         webp = encode_tile_webp(rgba)
         db.put_tiles([(11, 328, 791, webp), (11, 329, 791, webp)])
         counts = db.build_overviews(max_zoom=11, min_zoom=8)

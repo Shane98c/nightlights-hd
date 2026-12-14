@@ -86,23 +86,3 @@ def mercator_pixel_size_m(z: int, tile_size: int = 256) -> float:
 def ground_resolution_m(lat_deg: float, z: int, tile_size: int = 256) -> float:
     """Approximate real ground meters per pixel at latitude lat_deg and zoom z."""
     return mercator_pixel_size_m(z, tile_size) * math.cos(math.radians(clamp_lat(lat_deg)))
-
-
-def worldcover_tile_ids_for_bbox(bbox: tuple[float, float, float, float]) -> list[str]:
-    """Return ESA WorldCover 3x3-degree tile identifiers (e.g. 'N36W123') overlapping bbox."""
-    west, south, east, north = bbox
-    lat_start = int(math.floor(south / 3.0) * 3)
-    lat_end = int(math.floor((north - 1e-9) / 3.0) * 3)
-    lon_start = int(math.floor(west / 3.0) * 3)
-    lon_end = int(math.floor((east - 1e-9) / 3.0) * 3)
-    tiles: list[str] = []
-    for lat in range(lat_start, lat_end + 1, 3):
-        if lat < -60 or lat > 81:
-            continue
-        ns = f"N{lat:02d}" if lat >= 0 else f"S{abs(lat):02d}"
-        for lon in range(lon_start, lon_end + 1, 3):
-            if lon < -180 or lon >= 180:
-                continue
-            ew = f"E{lon:03d}" if lon >= 0 else f"W{abs(lon):03d}"
-            tiles.append(f"{ns}{ew}")
-    return tiles

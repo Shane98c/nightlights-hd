@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "nightlights-hd"
 version = "0.1.0"
-description = "Reproducible pipeline for dasymetrically downscaled global nighttime lights (VIIRS Black Marble x ESA WorldCover / Overture) packaged as PMTiles"
+description = "Global ~30 m (z0-z12) nighttime lights PMTiles pipeline from NASA Black Marble VNP46A4 and Overture Maps"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

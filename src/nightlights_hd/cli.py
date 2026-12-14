@@ -27,10 +27,8 @@ from .archive import (
     inspect_pmtiles,
     read_pmtiles_tile,
 )
-from .fusion import encode_rgba, fuse_nightlights
 from .overture import DEFAULT_OVERTURE_RELEASE, OvertureFetcher
 from .point_emitters import render_point_emitters
-from .roads import OvertureRoadsProvider
 from .tiling import (
     ground_resolution_m,
     lonlat_to_tile_float,
@@ -47,7 +45,6 @@ from .viirs import (
     Vnp46a4Provider,
     viirs_noise_floor_nw,
 )
-from .worldcover import WorldCoverProvider
 
 
 def parse_bbox(raw: str) -> tuple[float, float, float, float]:
@@ -164,73 +161,6 @@ def process_emitters_block(
     return out_tiles
 
 
-def process_dasymetric_block(
-    z: int,
-    x0: int,
-    x1: int,
-    y0: int,
-    y1: int,
-    viirs_provider: ViirsProvider,
-    wc_provider: WorldCoverProvider,
-    roads_provider: OvertureRoadsProvider | None,
-    palette: str,
-    webp_quality: int,
-    margin_px: int = 24,
-) -> list[tuple[int, int, int, bytes]]:
-    """Fuse a contiguous block of tiles (x0..x1, y0..y1) via WorldCover dasymetric mode."""
-    cols = x1 - x0 + 1
-    rows = y1 - y0 + 1
-    core_w = cols * TILE_SIZE
-    core_h = rows * TILE_SIZE
-
-    minx, _, _, maxy = tile_bounds_mercator(z, x0, y0)
-    _, miny, maxx, _ = tile_bounds_mercator(z, x1, y1)
-
-    px_m_3857 = (maxx - minx) / core_w
-    pad_m = margin_px * px_m_3857
-    padded_bounds = (minx - pad_m, miny - pad_m, maxx + pad_m, maxy + pad_m)
-    full_w = core_w + 2 * margin_px
-    full_h = core_h + 2 * margin_px
-
-    viirs = viirs_provider.read_mercator(padded_bounds, full_w, full_h)
-    if float(viirs.max()) < 0.02:
-        return []
-
-    surface_prior, water_mask = wc_provider.read_prior_mercator(padded_bounds, full_w, full_h)
-    road_prior = (
-        roads_provider.read_prior_mercator(padded_bounds, full_w, full_h)
-        if roads_provider is not None
-        else None
-    )
-
-    _, center_lat = mercator_to_lonlat((minx + maxx) / 2.0, (miny + maxy) / 2.0)
-    ground_px_m = ground_resolution_m(center_lat, z, TILE_SIZE)
-    fused_full = fuse_nightlights(
-        viirs=viirs,
-        surface_prior=surface_prior,
-        water_mask=water_mask,
-        pixel_size_m=ground_px_m,
-        road_prior=road_prior,
-    )
-
-    fused = fused_full[margin_px : margin_px + core_h, margin_px : margin_px + core_w]
-    rgba = encode_rgba(fused, palette=palette)
-
-    out_tiles: list[tuple[int, int, int, bytes]] = []
-    for row in range(rows):
-        for col in range(cols):
-            ty = y0 + row
-            tx = x0 + col
-            patch = rgba[
-                row * TILE_SIZE : (row + 1) * TILE_SIZE,
-                col * TILE_SIZE : (col + 1) * TILE_SIZE,
-            ]
-            if int(patch[..., 3].max()) < 3:
-                continue
-            out_tiles.append((z, tx, ty, encode_tile_webp(patch, quality=webp_quality)))
-    return out_tiles
-
-
 def _worker_run_block(job: dict) -> tuple[str, list[tuple[int, int, int, bytes]]]:
     """Process-pool entrypoint for parallel tile-block rendering."""
     args = argparse.Namespace(**job["args"])
@@ -241,55 +171,31 @@ def _worker_run_block(job: dict) -> tuple[str, list[tuple[int, int, int, bytes]]
     z, bx0, bx1, by0, by1 = job["block"]
     block_id = f"{z}/{bx0}-{bx1}/{by0}-{by1}"
 
-    if args.mode == "emitters":
-        chunk_prefix = job.get("overture_prefix") or args.overture_prefix
-        prebuilt = Path(chunk_prefix) if chunk_prefix else None
-        ov = OvertureFetcher(
-            release=args.overture_release,
-            cache_dir=cache_dir,
-            prebuilt_prefix=prebuilt,
-        )
-        tiles = process_emitters_block(
-            z=z,
-            x0=bx0,
-            x1=bx1,
-            y0=by0,
-            y1=by1,
-            viirs_provider=viirs_provider,
-            overture_fetcher=ov,
-            exposure=args.exposure,
-            webp_quality=args.webp_quality,
-        )
-    else:
-        wc = WorldCoverProvider(
-            cache_dir=cache_dir,
-            download_full_tiles=args.cache_worldcover,
-            oversample=args.oversample,
-        )
-        roads = (
-            OvertureRoadsProvider(release=args.overture_release, cache_dir=cache_dir)
-            if args.roads
-            else None
-        )
-        tiles = process_dasymetric_block(
-            z=z,
-            x0=bx0,
-            x1=bx1,
-            y0=by0,
-            y1=by1,
-            viirs_provider=viirs_provider,
-            wc_provider=wc,
-            roads_provider=roads,
-            palette=args.palette,
-            webp_quality=args.webp_quality,
-        )
+    chunk_prefix = job.get("overture_prefix") or args.overture_prefix
+    prebuilt = Path(chunk_prefix) if chunk_prefix else None
+    ov = OvertureFetcher(
+        release=args.overture_release,
+        cache_dir=cache_dir,
+        prebuilt_prefix=prebuilt,
+    )
+    tiles = process_emitters_block(
+        z=z,
+        x0=bx0,
+        x1=bx1,
+        y0=by0,
+        y1=by1,
+        viirs_provider=viirs_provider,
+        overture_fetcher=ov,
+        exposure=args.exposure,
+        webp_quality=args.webp_quality,
+    )
     return block_id, tiles
 
 
 def _build_fingerprint(args: argparse.Namespace, bbox: tuple[float, float, float, float]) -> dict:
     fingerprint = {
         "renderer_version": 3,  # Bump when staged pixels or block screening change.
-        "mode": args.mode,
+        "mode": "emitters",
         "viirs_source": args.viirs_source,
         "year": args.year,
         "overture_release": args.overture_release,
@@ -306,12 +212,7 @@ def _build_fingerprint(args: argparse.Namespace, bbox: tuple[float, float, float
         if "://" not in source:
             source = str(Path(source).resolve())
         fingerprint["viirs_geotiff"] = hashlib.sha256(source.encode()).hexdigest()
-    if args.mode == "dasymetric":
-        fingerprint.update(
-            roads=args.roads, palette=args.palette, webp_quality=args.webp_quality,
-            oversample=args.oversample,
-        )
-    elif args.overture_prefix:
+    if args.overture_prefix:
         fingerprint["overture_prefix"] = str(Path(args.overture_prefix).resolve())
     return fingerprint
 
@@ -336,14 +237,11 @@ def cmd_build(args: argparse.Namespace) -> int:
             )
 
     print(
-        f"[nightlights-hd] Building mode={args.mode} z{min_zoom}..z{max_zoom} over bbox={bbox} "
+        f"[nightlights-hd] Building z{min_zoom}..z{max_zoom} over bbox={bbox} "
         f"({len(blocks)} block(s) of up to {block_size}x{block_size} tiles, workers={args.workers})"
     )
     print(f"  VIIRS:  {viirs_provider.attribution()}")
-    if args.mode == "emitters":
-        print(f"  Engine: Discrete HDR point emitters (Overture {args.overture_release})")
-    else:
-        print("  Engine: ESA WorldCover 10m dasymetric disaggregation")
+    print(f"  Engine: Discrete HDR point emitters (Overture {args.overture_release})")
 
     db = TileStageDB(stage_path)
     try:
@@ -363,8 +261,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         # ONCE per region (skipping dark ocean/wilderness chunks entirely!) and every worker
         # reads locally from SSD.
         use_chunks = (
-            args.mode == "emitters"
-            and not args.overture_prefix
+            not args.overture_prefix
             and args.overture_chunk_deg > 0
             and len(pending_blocks) > 0
         )
@@ -558,58 +455,24 @@ def cmd_build(args: argparse.Namespace) -> int:
                         )
         else:
             prebuilt = Path(args.overture_prefix) if args.overture_prefix else None
-            ov = (
-                OvertureFetcher(
-                    release=args.overture_release,
-                    cache_dir=cache_dir,
-                    prebuilt_prefix=prebuilt,
-                )
-                if args.mode == "emitters"
-                else None
-            )
-            wc = (
-                WorldCoverProvider(
-                    cache_dir=cache_dir,
-                    download_full_tiles=args.cache_worldcover,
-                    oversample=args.oversample,
-                )
-                if args.mode == "dasymetric"
-                else None
-            )
-            roads = (
-                OvertureRoadsProvider(release=args.overture_release, cache_dir=cache_dir)
-                if (args.mode == "dasymetric" and args.roads)
-                else None
+            ov = OvertureFetcher(
+                release=args.overture_release,
+                cache_dir=cache_dir,
+                prebuilt_prefix=prebuilt,
             )
             for idx, (bx0, bx1, by0, by1) in enumerate(pending_blocks, 1):
                 block_id = f"{max_zoom}/{bx0}-{bx1}/{by0}-{by1}"
-                if args.mode == "emitters":
-                    assert ov is not None
-                    tiles = process_emitters_block(
-                        z=max_zoom,
-                        x0=bx0,
-                        x1=bx1,
-                        y0=by0,
-                        y1=by1,
-                        viirs_provider=viirs_provider,
-                        overture_fetcher=ov,
-                        exposure=args.exposure,
-                        webp_quality=args.webp_quality,
-                    )
-                else:
-                    assert wc is not None
-                    tiles = process_dasymetric_block(
-                        z=max_zoom,
-                        x0=bx0,
-                        x1=bx1,
-                        y0=by0,
-                        y1=by1,
-                        viirs_provider=viirs_provider,
-                        wc_provider=wc,
-                        roads_provider=roads,
-                        palette=args.palette,
-                        webp_quality=args.webp_quality,
-                    )
+                tiles = process_emitters_block(
+                    z=max_zoom,
+                    x0=bx0,
+                    x1=bx1,
+                    y0=by0,
+                    y1=by1,
+                    viirs_provider=viirs_provider,
+                    overture_fetcher=ov,
+                    exposure=args.exposure,
+                    webp_quality=args.webp_quality,
+                )
                 db.commit_block(block_id, tiles)
                 written += len(tiles)
                 if idx == len(pending_blocks) or idx % 5 == 0:
@@ -626,46 +489,28 @@ def cmd_build(args: argparse.Namespace) -> int:
             output_path=output_path,
             viirs_provider=viirs_provider,
             bounds=bbox,
-            palette=args.palette if args.mode == "dasymetric" else "warm",
+            palette="warm",
             workers=args.workers,
         )
         print("  Tile counts by zoom:", zoom_counts)
 
-        if args.mode == "emitters":
-            sources = [
-                viirs_provider.attribution(),
-                f"Overture Maps ({args.overture_release}, ODbL / OSM contributors)",
-            ]
-            license_id = "ODbL-1.0 (contains Overture Maps / OpenStreetMap features)"
-            desc = (
-                "Physically-based discrete point-emitter nighttime lights constrained by "
-                "VIIRS Black Marble radiance using Overture buildings, POIs, roads, and ports."
-            )
-            method = "discrete HDR point-emitter synthesis with VIIRS radiance gating"
-        else:
-            sources = [viirs_provider.attribution(), "ESA WorldCover 2021 10m (CC-BY-4.0)"]
-            license_id = "CC-BY-4.0"
-            if args.roads:
-                sources.append(
-                    f"Overture Maps Transportation ({args.overture_release}, ODbL / OSM contributors)"
-                )
-                license_id = "ODbL-1.0 (contains Overture Maps / OpenStreetMap road geometry)"
-            desc = (
-                "Dasymetrically downscaled nighttime lights redistributing ~500m VIIRS "
-                "Black Marble radiance onto 10m ESA WorldCover urban/water geometry."
-            )
-            method = "radiance-conserving dasymetric disaggregation"
-
+        sources = [
+            viirs_provider.attribution(),
+            f"Overture Maps ({args.overture_release}, ODbL / OSM contributors)",
+        ]
         metadata = {
-            "name": f"Nightlights HD ({args.mode}, z{min_zoom}-z{max_zoom})",
-            "description": desc,
-            "version": "1.0.0",
+            "name": f"Nightlights HD (z{min_zoom}-z{max_zoom})",
+            "description": (
+                "Discrete point-emitter nighttime lights constrained by "
+                "VIIRS Black Marble radiance using Overture buildings, POIs, roads, and ports."
+            ),
+            "version": "2.0.0",
             "type": "overlay",
             "format": "webp",
-            "license": license_id,
+            "license": "ODbL-1.0 (contains Overture Maps / OpenStreetMap features)",
             "attribution": " · ".join(sources),
-            "methodology": method,
-            "mode": args.mode,
+            "methodology": "discrete HDR point-emitter synthesis with VIIRS radiance gating",
+            "mode": "emitters",
             "zoom_counts": {str(k): v for k, v in sorted(zoom_counts.items())},
         }
         summary = db.export_pmtiles(
@@ -767,12 +612,6 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Build globally (-180,-60,180,75).",
     )
-    p_build.add_argument(
-        "--mode",
-        choices=["emitters", "dasymetric"],
-        default="emitters",
-        help="Rendering engine: 'emitters' (discrete HDR point lights, default) or 'dasymetric' (WorldCover).",
-    )
     p_build.add_argument("--min-zoom", type=int, default=0)
     p_build.add_argument("--max-zoom", type=int, default=12)
     p_build.add_argument(
@@ -784,7 +623,7 @@ def main(argv: list[str] | None = None) -> int:
     p_build.add_argument("--year", type=int, default=2025, help="VNP46A4 annual composite year.")
     p_build.add_argument("--gibs-date", default=DEFAULT_GIBS_DATE, help="GIBS NOAA-21 date.")
     p_build.add_argument("--viirs-geotiff", help="Local/remote GeoTIFF path when source=geotiff.")
-    p_build.add_argument("--exposure", type=float, default=1.85, help="HDR exposure for emitters mode.")
+    p_build.add_argument("--exposure", type=float, default=1.85, help="HDR exposure.")
     p_build.add_argument("--overture-release", default=DEFAULT_OVERTURE_RELEASE)
     p_build.add_argument(
         "--overture-prefix",
@@ -807,22 +646,10 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Delete each regional Overture chunk parquet after its blocks are staged (keeps disk bounded on CONUS/global builds).",
     )
-    p_build.add_argument(
-        "--roads",
-        action="store_true",
-        help="(dasymetric mode only) Also burn in Overture Maps roads & bridges.",
-    )
-    p_build.add_argument("--palette", choices=["warm", "grayscale"], default="warm")
     p_build.add_argument("--webp-quality", type=int, default=86)
-    p_build.add_argument("--oversample", type=int, default=5, help="WorldCover oversample factor.")
     p_build.add_argument("--block-tiles", type=int, default=4, help="Tiles per processing block.")
     p_build.add_argument("--workers", type=int, default=1, help="Parallel worker processes.")
     p_build.add_argument("--cache-dir", default="cache", help="Cache directory for downloaded tiles.")
-    p_build.add_argument(
-        "--cache-worldcover",
-        action="store_true",
-        help="Download full 3x3-deg WorldCover COGs into cache-dir.",
-    )
     p_build.add_argument("--stage-db", help="Optional path for resumable SQLite staging DB.")
     p_build.add_argument("--resume", action="store_true", help="Skip completed blocks in stage DB.")
     p_build.add_argument("--keep-stage", action="store_true", help="Keep staging SQLite after export.")
