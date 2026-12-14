@@ -180,7 +180,7 @@ const map = new maplibregl.Map({{
   container: "map",
   center: [{center_lon:.4f}, {center_lat:.4f}],
   zoom: {init_zoom:.2f},
-  maxZoom: 16,
+  maxZoom: 13.5,
   style: "https://tiles.openfreemap.org/styles/dark",
 }});
 map.addControl(new maplibregl.NavigationControl({{ showCompass: true }}), "top-right");
@@ -194,6 +194,7 @@ document.getElementById("toggleHud").onclick = () => {{
 let currentMode = "hd";
 let currentOpacity = 1.0;
 let isBlinking = false;
+const basemapRoadLines = [];
 
 function applyLayerState() {{
   const effMode = isBlinking ? "iss" : currentMode;
@@ -207,6 +208,11 @@ function applyLayerState() {{
   setLayer("nl-nasa", effMode === "nasa");
   setLayer("nl-gibs", effMode === "gibs");
   ISS_SCENES.forEach((sc) => setLayer("iss-" + sc.id, effMode === "iss"));
+  const lightsOn = effMode !== "off" && currentOpacity > 0.05;
+  for (const item of basemapRoadLines) {{
+    if (!map.getLayer(item.id)) continue;
+    map.setPaintProperty(item.id, "line-opacity", lightsOn ? 0.16 : item.orig);
+  }}
 }}
 
 function setMode(mode) {{
@@ -244,6 +250,11 @@ map.on("load", () => {{
   if (map.getLayer("background")) {{
     map.setPaintProperty("background", "background-color", "#06080e");
   }}
+  for (const l of layers) {{
+    if (l.type === "line" && !/boundary|border/i.test(l.id)) {{
+      basemapRoadLines.push({{ id: l.id, orig: map.getPaintProperty(l.id, "line-opacity") }});
+    }}
+  }}
 
   map.addSource("nightlightsHd", {{
     type: "raster",
@@ -251,6 +262,7 @@ map.on("load", () => {{
     tileSize: 256,
     minzoom: {min_zoom},
     maxzoom: {max_zoom},
+    bounds: [{west:.4f}, {south:.4f}, {east:.4f}, {north:.4f}],
     attribution: "NASA Black Marble VNP46A4 (2025) · Overture Maps / OSM · ISS photos: Earth Science and Remote Sensing Unit, NASA JSC (eol.jsc.nasa.gov)"
   }});
   map.addSource("nightlightsGibs", {{
@@ -266,9 +278,9 @@ map.on("load", () => {{
     attribution: "NASA GIBS NOAA-21 Gap-Filled BRDF Black Marble ({nasa_latest_date})"
   }});
 
-  map.addLayer({{ id: "nl-gibs", type: "raster", source: "nightlightsGibs", layout: {{ visibility: "none" }}, paint: {{ "raster-opacity": 0.85, "raster-fade-duration": 200 }} }}, beforeId);
-  map.addLayer({{ id: "nl-nasa", type: "raster", source: "nightlightsNasaLatest", layout: {{ visibility: "none" }}, paint: {{ "raster-opacity": 0.90, "raster-fade-duration": 200 }} }}, beforeId);
-  map.addLayer({{ id: "nl-hd", type: "raster", source: "nightlightsHd", paint: {{ "raster-opacity": currentOpacity, "raster-fade-duration": 200 }} }}, beforeId);
+  map.addLayer({{ id: "nl-gibs", type: "raster", source: "nightlightsGibs", layout: {{ visibility: "none" }}, paint: {{ "raster-opacity": 0.85, "raster-resampling": "linear", "raster-fade-duration": 100 }} }}, beforeId);
+  map.addLayer({{ id: "nl-nasa", type: "raster", source: "nightlightsNasaLatest", layout: {{ visibility: "none" }}, paint: {{ "raster-opacity": 0.90, "raster-resampling": "linear", "raster-fade-duration": 100 }} }}, beforeId);
+  map.addLayer({{ id: "nl-hd", type: "raster", source: "nightlightsHd", paint: {{ "raster-opacity": currentOpacity, "raster-resampling": "linear", "raster-fade-duration": 100 }} }}, beforeId);
   if ({str(has_alt).lower()}) {{
     map.addSource("nightlightsAlt", {{
       type: "raster",
@@ -276,9 +288,10 @@ map.on("load", () => {{
       tileSize: 256,
       minzoom: {alt_min_zoom},
       maxzoom: {alt_max_zoom},
+      bounds: [{west:.4f}, {south:.4f}, {east:.4f}, {north:.4f}],
       attribution: "{safe_alt_attr}"
     }});
-    map.addLayer({{ id: "nl-alt", type: "raster", source: "nightlightsAlt", layout: {{ visibility: "none" }}, paint: {{ "raster-opacity": currentOpacity, "raster-fade-duration": 200 }} }}, beforeId);
+    map.addLayer({{ id: "nl-alt", type: "raster", source: "nightlightsAlt", layout: {{ visibility: "none" }}, paint: {{ "raster-opacity": currentOpacity, "raster-resampling": "linear", "raster-fade-duration": 100 }} }}, beforeId);
   }}
 
   ISS_SCENES.forEach((sc) => {{
