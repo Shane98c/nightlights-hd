@@ -1,6 +1,6 @@
 # nightlights-hd
 
-Build global (`60°S–75°N`, `z0–z12`, ~30 m) nighttime light tiles from NASA Black Marble (`VNP46A4`) and Overture Maps as a single WebP **PMTiles v3** archive.
+Build global (`60°S–75°N`, `z0–z12`, ~30 m) nighttime light tiles from NASA Black Marble (`VNP46A4`) and Overture Maps as a single WebP **PMTiles v3** archive. **Designed for cartographic visualization only**, not scientific measurement.
 
 **[Live interactive map](https://nightlights-hd.shane98c.workers.dev)** — compare `z0–z12` tiles against daily NASA NOAA-21, GIBS 2016, and 22 georeferenced NASA ISS photographs (hold `Space` to blink between layers).
 
@@ -33,6 +33,7 @@ Evaluated against 22 georeferenced NASA ISS photographs across 6 continents bund
 
 ### Known limitations
 
+- **Visualization only:** fine (~30 m) detail is synthesized from Overture geometry constrained by ~500 m VIIRS radiance. Do not use these tiles for photometry, light-pollution studies, or sub-500 m socioeconomic analysis; use native `VNP46A4` for scientific work.
 - **Lamp color temperature:** `VNP46A4` is panchromatic (`500–900 nm`), so sodium-heavy cities (Madrid, Hong Kong, Paris, East Berlin) appear warmer in ISS photography than in the synthesized neutral-warm palette.
 - **Unmapped remote sources:** isolated gas flares, oil fields, and remote mines render accurately at `z0–z9` from native VIIRS, but appear dimmer at `z10–z12` where Overture geometry is absent.
 - **Sparse tagging:** some international airport aprons (e.g., Singapore Changi) and refineries with sparse Overture tags render dimmer than in ISS frames.
