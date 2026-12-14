@@ -4,7 +4,7 @@ Build global (`60°S–75°N`, `z0–z12`, ~30 m) nighttime light tiles from NAS
 
 **[Live interactive map](https://nightlights-hd.shane98c.workers.dev)** — compare `z0–z12` tiles against daily NASA NOAA-21, GIBS 2016, and 22 georeferenced NASA ISS photographs (hold `Space` to blink between layers).
 
-![Las Vegas: 500 m NASA Black Marble vs. nightlights-hd v2 (~30 m) vs. NASA ISS-73](docs/figures/01-hero-las-vegas-vs-iss.png)
+![Las Vegas: 500 m NASA Black Marble vs. nightlights-hd (~30 m) vs. NASA ISS-73](docs/figures/01-hero-las-vegas-vs-iss.png)
 
 ## Why
 
@@ -23,7 +23,7 @@ NASA Black Marble (`VNP46A4`) is ~500 m per pixel (`~z8`). At city or flight-alt
 
 ## Validation
 
-![Global validation: nightlights-hd v2 PMTiles vs. NASA ISS photography](docs/figures/02-global-iss-validation.png)
+![Global validation: nightlights-hd PMTiles vs. NASA ISS photography](docs/figures/02-global-iss-validation.png)
 
 Evaluated against 22 georeferenced NASA ISS photographs across 6 continents bundled in [`demo/iss/`](demo/iss/). Across 12 cities registered independently to Overture roads and `VNP46A4` (Singapore, Hong Kong, Tokyo, Istanbul, Mumbai, Berlin, Madrid, Paris, London, Johannesburg, Melbourne, Buenos Aires), median blurred log-luminance correlation is `0.884`.
 
@@ -74,15 +74,15 @@ uv run nightlights-hd build \
   --cleanup-chunk-cache \
   --workers 8 \
   --resume \
-  -o dist/nightlights-hd-2025-v2-z12.pmtiles
+  -o dist/nightlights-hd-2025-z12.pmtiles
 ```
 
 ### Local viewer & CLI inspection
 
 ```bash
-uv run nightlights-hd serve dist/nightlights-hd-2025-v2-z12.pmtiles --port 8787
-uv run nightlights-hd inspect dist/nightlights-hd-2025-v2-z12.pmtiles
-uv run nightlights-hd render-preview dist/nightlights-hd-2025-v2-z12.pmtiles \
+uv run nightlights-hd serve dist/nightlights-hd-2025-z12.pmtiles --port 8787
+uv run nightlights-hd inspect dist/nightlights-hd-2025-z12.pmtiles
+uv run nightlights-hd render-preview dist/nightlights-hd-2025-z12.pmtiles \
   --bbox=-122.54,37.50,-122.06,37.90 --zoom 12 -o preview.png
 ```
 

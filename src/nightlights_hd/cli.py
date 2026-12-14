@@ -499,7 +499,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                 "Discrete point-emitter nighttime lights constrained by "
                 "VIIRS Black Marble radiance using Overture buildings, POIs, roads, and ports."
             ),
-            "version": "2.0.0",
+            "version": "1.0.0",
             "type": "overlay",
             "format": "webp",
             "license": "ODbL-1.0 (contains Overture Maps / OpenStreetMap features)",
