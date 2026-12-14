@@ -55,7 +55,7 @@
       <button class="minbtn" id="toggleHud" title="Collapse panel">−</button>
     </div>
   </div>
-  <div class="sub" id="srcLabel">Pass ?url=https://.../nightlights-hd-2025-z12.pmtiles</div>
+  <div class="sub" id="srcLabel">nightlights-hd-2025-v2-z12 · global 30m</div>
   <div class="hud-body">
     <div class="seg" id="modeSeg">
       <button data-mode="hd" class="active">HD 2025</button>
@@ -88,6 +88,7 @@
 <script>
 const params = new URLSearchParams(window.location.search);
 const pmtilesUrl = params.get("url") || "";
+const DEFAULT_TILES_URL = "https://flyover-nightlights-tiles.shane98c.workers.dev/v2/{z}/{x}/{y}.webp";
 const latestDate = (() => new Date(Date.now() - 2 * 86400 * 1000).toISOString().slice(0, 10))();
 
 if (pmtilesUrl) {
@@ -164,15 +165,26 @@ map.on("load", async () => {
   map.addLayer({ id: "nl-gibs", type: "raster", source: "nightlightsGibs", layout: { visibility: "none" }, paint: { "raster-opacity": 0.85, "raster-fade-duration": 200 } }, beforeId);
   map.addLayer({ id: "nl-nasa", type: "raster", source: "nightlightsNasa", layout: { visibility: "none" }, paint: { "raster-opacity": 0.90, "raster-fade-duration": 200 } }, beforeId);
 
+  const hdAttribution =
+    "NASA Black Marble VNP46A4 (2025) · Overture Maps / OSM · ISS photos: Earth Science and Remote Sensing Unit, NASA JSC (eol.jsc.nasa.gov)";
   if (pmtilesUrl) {
     map.addSource("nightlightsHd", {
       type: "raster",
       url: "pmtiles://" + pmtilesUrl,
       tileSize: 256,
-      attribution: "NASA Black Marble VNP46A4 (2025) · Overture Maps / OSM"
+      attribution: hdAttribution,
     });
-    map.addLayer({ id: "nl-hd", type: "raster", source: "nightlightsHd", paint: { "raster-opacity": currentOpacity, "raster-fade-duration": 200 } }, beforeId);
+  } else {
+    map.addSource("nightlightsHd", {
+      type: "raster",
+      tiles: [DEFAULT_TILES_URL],
+      tileSize: 256,
+      minzoom: 0,
+      maxzoom: 12,
+      attribution: hdAttribution,
+    });
   }
+  map.addLayer({ id: "nl-hd", type: "raster", source: "nightlightsHd", paint: { "raster-opacity": currentOpacity, "raster-fade-duration": 200 } }, beforeId);
 
   try {
     const resp = await fetch("./iss/manifest.json");
