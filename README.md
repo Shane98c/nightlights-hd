@@ -2,7 +2,7 @@
 
 Build global (`60°S–75°N`, `z0–z12`, ~30 m) nighttime light tiles from NASA Black Marble (`VNP46A4`) and Overture Maps as a single WebP **PMTiles v3** archive. **Designed for cartographic visualization only**, not scientific measurement.
 
-**[Live interactive map](https://nightlights-hd.shane98c.workers.dev)** — compare `z0–z12` tiles against daily NASA NOAA-21, GIBS 2016, and 22 georeferenced NASA ISS photographs (hold `Space` to blink between layers).
+**[Live interactive map](https://nightlights-hd.shane98c.workers.dev)** · **[PMTiles archive](https://open.flyovercountry.app/nightlights-hd/nightlights-hd-2025-z12.pmtiles)** (`3.38 GiB`, `z0–z12`) — compare against daily NASA NOAA-21, GIBS 2016, and 22 georeferenced NASA ISS photographs (hold `Space` to blink between layers).
 
 ![Las Vegas: 500 m NASA Black Marble vs. nightlights-hd (~30 m) vs. NASA ISS-73](docs/figures/01-hero-las-vegas-vs-iss.png)
 
@@ -35,6 +35,49 @@ Evaluated against 22 georeferenced NASA ISS photographs across 6 continents bund
 - **Lamp color temperature:** `VNP46A4` is panchromatic (`500–900 nm`), so sodium-heavy cities (Madrid, Hong Kong, Paris, East Berlin) appear warmer in ISS photography than in the synthesized neutral-warm palette.
 - **Unmapped remote sources:** isolated gas flares, oil fields, and remote mines render accurately at `z0–z9` from native VIIRS, but appear dimmer at `z10–z12` where Overture geometry is absent.
 - **Sparse tagging:** some international airport aprons (e.g., Singapore Changi) and refineries with sparse Overture tags render dimmer than in ISS frames.
+
+## Use on a map
+
+The global archive is hosted as a single HTTP Range-capable WebP **PMTiles v3** file:
+
+```text
+https://open.flyovercountry.app/nightlights-hd/nightlights-hd-2025-z12.pmtiles
+```
+
+### MapLibre GL JS
+
+```js
+import maplibregl from "maplibre-gl";
+import { Protocol } from "pmtiles";
+
+const protocol = new Protocol();
+maplibregl.addProtocol("pmtiles", protocol.tile);
+
+map.on("load", () => {
+  map.addSource("nightlights", {
+    type: "raster",
+    url: "pmtiles://https://open.flyovercountry.app/nightlights-hd/nightlights-hd-2025-z12.pmtiles",
+    tileSize: 256,
+    bounds: [-180, -60, 180, 75],
+    attribution: "NASA Black Marble VNP46A4 (2025) · Overture Maps / OSM",
+  });
+
+  map.addLayer({
+    id: "nightlights",
+    type: "raster",
+    source: "nightlights",
+    paint: { "raster-resampling": "linear", "raster-fade-duration": 100 },
+  });
+});
+```
+
+### QGIS
+
+In **Layer → Add Layer → Add Raster Layer** (QGIS 3.34+ with GDAL PMTiles support), select **Protocol: HTTP(S)** and paste:
+
+```text
+/vsicurl/https://open.flyovercountry.app/nightlights-hd/nightlights-hd-2025-z12.pmtiles
+```
 
 ## Quick Start
 
