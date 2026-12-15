@@ -87,12 +87,13 @@
 
 <script>
 const params = new URLSearchParams(window.location.search);
-const pmtilesUrl = params.get("url") || "";
-const DEFAULT_TILES_URL = "https://flyover-nightlights-tiles.shane98c.workers.dev/v2/{z}/{x}/{y}.webp";
+const DEFAULT_PMTILES_URL = "https://open.flyovercountry.app/nightlights-hd/nightlights-hd-2025-z12.pmtiles";
+const customUrl = params.get("url") || "";
+const pmtilesUrl = customUrl || DEFAULT_PMTILES_URL;
 const latestDate = (() => new Date(Date.now() - 2 * 86400 * 1000).toISOString().slice(0, 10))();
 
-if (pmtilesUrl) {
-  document.getElementById("srcLabel").textContent = pmtilesUrl.split("/").pop();
+if (customUrl) {
+  document.getElementById("srcLabel").textContent = customUrl.split("/").pop();
 }
 
 const protocol = new pmtiles.Protocol();
@@ -178,25 +179,13 @@ map.on("load", async () => {
 
   const hdAttribution =
     "NASA Black Marble VNP46A4 (2025) · Overture Maps / OSM · ISS photos: Earth Science and Remote Sensing Unit, NASA JSC (eol.jsc.nasa.gov)";
-  if (pmtilesUrl) {
-    map.addSource("nightlightsHd", {
-      type: "raster",
-      url: "pmtiles://" + pmtilesUrl,
-      tileSize: 256,
-      bounds: [-180, -60, 180, 75],
-      attribution: hdAttribution,
-    });
-  } else {
-    map.addSource("nightlightsHd", {
-      type: "raster",
-      tiles: [DEFAULT_TILES_URL],
-      tileSize: 256,
-      minzoom: 0,
-      maxzoom: 12,
-      bounds: [-180, -60, 180, 75],
-      attribution: hdAttribution,
-    });
-  }
+  map.addSource("nightlightsHd", {
+    type: "raster",
+    url: "pmtiles://" + pmtilesUrl,
+    tileSize: 256,
+    bounds: [-180, -60, 180, 75],
+    attribution: hdAttribution,
+  });
   map.addLayer({ id: "nl-hd", type: "raster", source: "nightlightsHd", paint: { "raster-opacity": currentOpacity, "raster-resampling": "linear", "raster-fade-duration": 100 } }, beforeId);
 
   try {
